@@ -7,7 +7,8 @@ class ChapterContentDAO {
     
     /// 保存章节内容
     func save(_ content: ChapterContent) throws {
-        try db?.write { db in
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
             try db.execute(sql: """
                 INSERT OR REPLACE INTO chapter_contents (
                     chapterUrl, bookUrl, content, cachedTime
@@ -63,13 +64,6 @@ class ChapterContentDAO {
         }
     }
 
-    /// 删除单章缓存，供阅读器主动刷新正文前失效旧内容。
-    func delete(chapterUrl: String) throws {
-        try db?.write { db in
-            try db.execute(sql: "DELETE FROM chapter_contents WHERE chapterUrl = ?", arguments: [chapterUrl])
-        }
-    }
-    
     /// 清理过期缓存（超过30天）
     func cleanExpiredCache() throws {
         let thirtyDaysAgo = Int64(Date().timeIntervalSince1970) - (30 * 24 * 3600)

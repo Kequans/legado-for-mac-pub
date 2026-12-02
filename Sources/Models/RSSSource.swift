@@ -78,6 +78,11 @@ struct RSSSource: Codable, Identifiable {
 
     // MARK: - 计算属性
 
+    /// 单网页和分类入口由 WebKit 展示，只有文章列表需要抓取并入库。
+    var usesArticleList: Bool {
+        !singleUrl && (sortUrl ?? "").isEmpty
+    }
+
     /// 是否是标准RSS源
     var isStandardRSS: Bool {
         return ruleArticles == nil || ruleArticles?.isEmpty == true

@@ -69,6 +69,7 @@ func XCTUnwrap<T>(_ value: T?) throws -> T {
         let elements = try BookSourceEngine.shared.selectRuleElements(html: toc, rule: ".directoryArea.1@p", baseUrl: "https://example.org/book/")
         XCTAssertEqual(try elements.map { try LegadoRuleParser.value(in: $0, rule: "a@href") }, ["1.html", "2.html"])
         print("PASS: 11 Android DOM compatibility cases")
+        try runRSSRegression()
         try await runAdvancedRegression()
     }
 }

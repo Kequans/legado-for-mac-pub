@@ -35,119 +35,62 @@ class RSSSourceEngine {
 
     /// 解析标准RSS源（RSS 2.0, Atom）
     private func parseStandardRSS(source: RSSSource) async throws -> [Article] {
-        // 获取RSS内容
-        let content = try await fetchContent(url: source.sourceUrl, headers: source.headerMap)
-
-        // 尝试解析RSS 2.0
-        if let articles = try? parseRSS20(content: content, sourceUrl: source.sourceUrl) {
-            print("✅ RSS 2.0解析成功，找到 \(articles.count) 篇文章")
-            return articles
-        }
-
-        // 尝试解析Atom
-        if let articles = try? parseAtom(content: content, sourceUrl: source.sourceUrl) {
-            print("✅ Atom解析成功，找到 \(articles.count) 篇文章")
-            return articles
-        }
-
-        throw RSSError.unsupportedFormat
+        guard let url = URL(string: source.sourceUrl) else { throw NetworkError.invalidURL }
+        var request = URLRequest(url: url)
+        request.allHTTPHeaderFields = source.headerMap
+        let response = try await NetworkManager.shared.response(for: request)
+        return try parseStandardDocument(response.text, sourceUrl: source.sourceUrl, baseURL: response.url)
     }
 
-    /// 解析RSS 2.0格式
-    private func parseRSS20(content: String, sourceUrl: String) throws -> [Article] {
-        var articles: [Article] = []
-
-        // 使用正则表达式提取item
-        let itemPattern = "<item[^>]*>(.*?)</item>"
-        guard let itemRegex = try? NSRegularExpression(pattern: itemPattern, options: [.dotMatchesLineSeparators]) else {
-            throw RSSError.parseError("无法创建正则表达式")
+    /// 网络层已解码文本，XML 声明中的原始字节编码不应再应用一次。
+    func parseStandardDocument(_ text: String, sourceUrl: String, baseURL: URL) throws -> [Article] {
+        var xml = text[...]
+        if xml.first == "\u{FEFF}" { xml = xml.dropFirst() }
+        if xml.hasPrefix("<?xml "), let declarationEnd = xml.range(of: "?>") {
+            xml = xml[declarationEnd.upperBound...]
         }
-
-        let nsContent = content as NSString
-        let matches = itemRegex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
-
-        for match in matches {
-            let itemContent = nsContent.substring(with: match.range(at: 1))
-
-            // 提取标题
-            guard let title = extractTag(from: itemContent, tag: "title") else { continue }
-
-            // 提取链接
-            guard let link = extractTag(from: itemContent, tag: "link") else { continue }
-
-            // 提取描述
-            let description = extractTag(from: itemContent, tag: "description")
-
-            // 提取发布时间
-            let pubDateStr = extractTag(from: itemContent, tag: "pubDate")
-            let pubDate = pubDateStr.flatMap { parseRFC822Date($0) }
-
-            // 提取图片（可能在enclosure或description中）
-            var imageUrl: String?
-            if let enclosureUrl = extractAttribute(from: itemContent, tag: "enclosure", attribute: "url") {
-                imageUrl = enclosureUrl
-            } else if let desc = description {
-                imageUrl = extractImageFromHTML(desc)
+        let document = try XMLDocument(xmlString: String(xml), options: [.nodeLoadExternalEntitiesNever])
+        guard let root = document.rootElement() else { throw RSSError.unsupportedFormat }
+        let entries: [XMLElement]
+        let isAtom: Bool
+        switch root.localName {
+        case "rss":
+            guard let channel = children("channel", of: root).first else { throw RSSError.unsupportedFormat }
+            entries = children("item", of: channel)
+            isAtom = false
+        case "feed":
+            entries = children("entry", of: root)
+            isAtom = true
+        default:
+            throw RSSError.unsupportedFormat
+        }
+        return entries.compactMap { entry in
+            func field(_ name: String) -> String? {
+                children(name, of: entry).first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-
-            let article = Article(
-                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                link: resolveUrl(link.trimmingCharacters(in: .whitespacesAndNewlines), baseUrl: sourceUrl),
-                description: description?.trimmingCharacters(in: .whitespacesAndNewlines),
-                imageUrl: imageUrl.map { resolveUrl($0, baseUrl: sourceUrl) },
-                pubDate: pubDate,
-                sourceUrl: sourceUrl
-            )
-
-            articles.append(article)
+            let rawLink: String?
+            if isAtom {
+                rawLink = children("link", of: entry).first {
+                    let rel = $0.attribute(forName: "rel")?.stringValue ?? "alternate"
+                    return rel == "alternate" && $0.attribute(forName: "href") != nil
+                }?.attribute(forName: "href")?.stringValue
+            } else {
+                rawLink = field("link")
+            }
+            guard let title = field("title"), !title.isEmpty, let rawLink, !rawLink.isEmpty else { return nil }
+            let description = isAtom ? field("content") ?? field("summary") : field("description")
+            let date = isAtom ? field("published") ?? field("updated") : field("pubDate")
+            let image = children("enclosure", of: entry).first?.attribute(forName: "url")?.stringValue
+                ?? description.flatMap(extractImageFromHTML)
+            return Article(title: title, link: resolveUrl(rawLink, baseUrl: baseURL.absoluteString),
+                           description: description, imageUrl: image.map { resolveUrl($0, baseUrl: baseURL.absoluteString) },
+                           pubDate: date.flatMap(isAtom ? parseISO8601Date : parseRFC822Date), sourceUrl: sourceUrl)
         }
-
-        return articles
     }
 
-    /// 解析Atom格式
-    private func parseAtom(content: String, sourceUrl: String) throws -> [Article] {
-        var articles: [Article] = []
-
-        // 使用正则表达式提取entry
-        let entryPattern = "<entry[^>]*>(.*?)</entry>"
-        guard let entryRegex = try? NSRegularExpression(pattern: entryPattern, options: [.dotMatchesLineSeparators]) else {
-            throw RSSError.parseError("无法创建正则表达式")
-        }
-
-        let nsContent = content as NSString
-        let matches = entryRegex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
-
-        for match in matches {
-            let entryContent = nsContent.substring(with: match.range(at: 1))
-
-            // 提取标题
-            guard let title = extractTag(from: entryContent, tag: "title") else { continue }
-
-            // 提取链接（Atom的link是属性）
-            guard let link = extractAttribute(from: entryContent, tag: "link", attribute: "href") else { continue }
-
-            // 提取摘要或内容
-            let summary = extractTag(from: entryContent, tag: "summary")
-            let content = extractTag(from: entryContent, tag: "content")
-            let description = content ?? summary
-
-            // 提取发布时间
-            let publishedStr = extractTag(from: entryContent, tag: "published") ?? extractTag(from: entryContent, tag: "updated")
-            let pubDate = publishedStr.flatMap { parseISO8601Date($0) }
-
-            let article = Article(
-                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                link: resolveUrl(link.trimmingCharacters(in: .whitespacesAndNewlines), baseUrl: sourceUrl),
-                description: description?.trimmingCharacters(in: .whitespacesAndNewlines),
-                pubDate: pubDate,
-                sourceUrl: sourceUrl
-            )
-
-            articles.append(article)
-        }
-
-        return articles
+    private func children(_ name: String, of parent: XMLElement) -> [XMLElement] {
+        (parent.children ?? []).compactMap { $0 as? XMLElement }
+            .filter { $0.localName == name && $0.uri == parent.uri }
     }
 
     // MARK: - 自定义规则解析
@@ -198,7 +141,7 @@ class RSSSourceEngine {
         return allArticles
     }
 
-    /// 解析单篇文章（暂不实现，需要集成BookSourceEngine）
+    /// 通过共享规则引擎解析单篇文章
     private func parseArticle(element: Element, source: RSSSource, baseUrl: String) throws -> Article? {
         let elementHTML = try element.outerHtml()
         let title = try parseField(source.ruleTitle, html: elementHTML, fallback: try element.text(), baseUrl: baseUrl, source: source)
@@ -305,37 +248,6 @@ class RSSSourceEngine {
         return try await NetworkManager.shared.get(url: url, headers: headers)
     }
 
-    /// 从XML中提取标签内容
-    private func extractTag(from content: String, tag: String) -> String? {
-        let pattern = "<\(tag)[^>]*>(.*?)</\(tag)>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
-            return nil
-        }
-
-        let nsContent = content as NSString
-        guard let match = regex.firstMatch(in: content, range: NSRange(location: 0, length: nsContent.length)) else {
-            return nil
-        }
-
-        let value = nsContent.substring(with: match.range(at: 1))
-        return decodeHTMLEntities(value)
-    }
-
-    /// 从XML中提取属性值
-    private func extractAttribute(from content: String, tag: String, attribute: String) -> String? {
-        let pattern = "<\(tag)[^>]*\(attribute)=\"([^\"]*)\""
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return nil
-        }
-
-        let nsContent = content as NSString
-        guard let match = regex.firstMatch(in: content, range: NSRange(location: 0, length: nsContent.length)) else {
-            return nil
-        }
-
-        return nsContent.substring(with: match.range(at: 1))
-    }
-
     /// 从HTML中提取图片URL
     private func extractImageFromHTML(_ html: String) -> String? {
         let pattern = "<img[^>]*src=\"([^\"]*)\""
@@ -409,42 +321,11 @@ class RSSSourceEngine {
         return nil
     }
 
-    /// 解析HTML实体
-    private func decodeHTMLEntities(_ string: String) -> String {
-        var result = string
-        result = result.replacingOccurrences(of: "&lt;", with: "<")
-        result = result.replacingOccurrences(of: "&gt;", with: ">")
-        result = result.replacingOccurrences(of: "&amp;", with: "&")
-        result = result.replacingOccurrences(of: "&quot;", with: "\"")
-        result = result.replacingOccurrences(of: "&apos;", with: "'")
-        result = result.replacingOccurrences(of: "&#39;", with: "'")
-        return result
-    }
-
-    /// 解析相对URL
     private func resolveUrl(_ urlString: String, baseUrl: String) -> String {
-        // 如果已经是完整URL，直接返回
-        if urlString.hasPrefix("http://") || urlString.hasPrefix("https://") {
-            return urlString
-        }
-
-        // 解析baseUrl
-        guard let base = URL(string: baseUrl) else {
-            return urlString
-        }
-
-        // 处理相对URL
-        if urlString.hasPrefix("/") {
-            // 绝对路径
-            let scheme = base.scheme ?? "https"
-            let host = base.host ?? ""
-            return "\(scheme)://\(host)\(urlString)"
-        } else {
-            // 相对路径
-            let basePath = base.deletingLastPathComponent().absoluteString
-            return basePath + "/" + urlString
-        }
+        guard let base = URL(string: baseUrl) else { return urlString }
+        return URL(string: urlString, relativeTo: base)?.absoluteURL.absoluteString ?? urlString
     }
+
 }
 
 // MARK: - 错误类型

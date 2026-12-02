@@ -1,6 +1,13 @@
 import Foundation
 import SwiftUI
 
+/// 源列表和文章列表共用刷新流程。解析或写入失败时保留原刷新时间。
+private func refreshArticles(_ source: RSSSource, using engine: RSSSourceEngine, dao: RSSSourceDAO) async throws {
+    let articles = try await engine.parse(source: source)
+    try dao.saveAll(articles)
+    try dao.updateLastUpdateTime(sourceUrl: source.sourceUrl, time: Int64(Date().timeIntervalSince1970))
+}
+
 /// 订阅源管理ViewModel
 @MainActor
 class RSSSourceViewModel: ObservableObject {
@@ -42,16 +49,7 @@ class RSSSourceViewModel: ObservableObject {
         errorMessage = nil
 
         do {
-            // 解析订阅源
-            let articles = try await engine.parse(source: source)
-            print("📰 从【\(source.sourceName)】获取到 \(articles.count) 篇文章")
-
-            // 保存文章到数据库
-            try dao.saveAll(articles)
-
-            // 更新最后更新时间
-            let now = Int64(Date().timeIntervalSince1970)
-            try dao.updateLastUpdateTime(sourceUrl: source.sourceUrl, time: now)
+            try await refreshArticles(source, using: engine, dao: dao)
 
             // 重新加载
             loadSources()
@@ -69,24 +67,23 @@ class RSSSourceViewModel: ObservableObject {
         errorMessage = nil
 
         do {
-            let enabledSources = try dao.getEnabledSources()
+            let enabledSources = try dao.getEnabledSources().filter(\.usesArticleList)
             print("📰 开始刷新 \(enabledSources.count) 个订阅源")
 
+            var failedSources: [String] = []
             for source in enabledSources {
                 do {
-                    let articles = try await engine.parse(source: source)
-                    try dao.saveAll(articles)
-
-                    let now = Int64(Date().timeIntervalSince1970)
-                    try dao.updateLastUpdateTime(sourceUrl: source.sourceUrl, time: now)
-
-                    print("✅ 【\(source.sourceName)】刷新成功，获取 \(articles.count) 篇文章")
+                    try await refreshArticles(source, using: engine, dao: dao)
                 } catch {
+                    failedSources.append(source.sourceName)
                     print("❌ 【\(source.sourceName)】刷新失败: \(error.localizedDescription)")
                 }
             }
 
             loadSources()
+            if !failedSources.isEmpty {
+                errorMessage = "刷新失败的订阅源：" + failedSources.joined(separator: "、")
+            }
         } catch {
             errorMessage = "刷新失败: \(error.localizedDescription)"
         }
@@ -122,9 +119,9 @@ class RSSSourceViewModel: ObservableObject {
     }
 
     /// 切换启用状态
-    func toggleEnabled(_ source: RSSSource) {
+    func setEnabled(_ enabled: Bool, for source: RSSSource) {
         do {
-            try dao.updateEnabled(sourceUrl: source.sourceUrl, enabled: !source.enabled)
+            try dao.updateEnabled(sourceUrl: source.sourceUrl, enabled: enabled)
             loadSources()
         } catch {
             errorMessage = "更新状态失败: \(error.localizedDescription)"
@@ -254,6 +251,19 @@ class ArticleListViewModel: ObservableObject {
         isLoading = false
     }
 
+    func refresh() async {
+        guard let source, !isLoading else { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            try await refreshArticles(source, using: engine, dao: dao)
+            loadArticles()
+        } catch {
+            errorMessage = "刷新失败: \(error.localizedDescription)"
+        }
+    }
+
     /// 加载未读文章
     func loadUnreadArticles() {
         isLoading = true
@@ -318,18 +328,19 @@ class ArticleListViewModel: ObservableObject {
     }
 
     /// 获取文章内容
-    func fetchContent(for article: Article) async -> String? {
-        guard let source = source, source.hasContentRule else {
-            return nil
-        }
+    func fetchContent(for article: Article) async {
+        guard let source, source.hasContentRule else { return }
+        errorMessage = nil
 
         do {
             let content = try await engine.fetchArticleContent(article: article, source: source)
+            guard !content.isEmpty else { throw RSSError.parseError("正文规则没有提取到内容") }
             try dao.updateContent(link: article.link, content: content)
-            return content
+            if let index = articles.firstIndex(where: { $0.link == article.link }) {
+                articles[index].content = content
+            }
         } catch {
             errorMessage = "获取内容失败: \(error.localizedDescription)"
-            return nil
         }
     }
 }

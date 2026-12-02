@@ -147,22 +147,23 @@ struct RSSSourceRow: View {
 
             Spacer()
 
-            // 刷新按钮
-            Button {
-                Task {
-                    await viewModel.refreshSource(source)
+            if source.usesArticleList {
+                Button {
+                    Task {
+                        await viewModel.refreshSource(source)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
-            } label: {
-                Image(systemName: "arrow.clockwise")
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
 
             // 启用开关
-            Toggle("", isOn: .constant(source.enabled))
-                .labelsHidden()
-                .onChange(of: source.enabled) { _ in
-                    viewModel.toggleEnabled(source)
-                }
+            Toggle("启用订阅源", isOn: Binding(
+                get: { source.enabled },
+                set: { viewModel.setEnabled($0, for: source) }
+            ))
+            .labelsHidden()
         }
         .padding(.vertical, 8)
         .modifier(MotionHover())
@@ -207,17 +208,23 @@ struct ArticleListView: View {
             }
         }
         .navigationTitle(source.sourceName)
+        .alert("订阅文章", isPresented: Binding(
+            get: { viewModel.errorMessage != nil },
+            set: { if !$0 { viewModel.errorMessage = nil } }
+        )) {
+            Button("确定") { viewModel.errorMessage = nil }
+        } message: { Text(viewModel.errorMessage ?? "") }
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 HStack {
-                    if !source.singleUrl && (source.sortUrl == nil || source.sortUrl?.isEmpty == true) {
+                    if source.usesArticleList {
                         Text("未读: \(viewModel.unreadCount)")
                             .font(.caption)
                             .foregroundColor(.secondary)
 
                         Button("刷新") {
                             Task {
-                                await refreshSource()
+                                await viewModel.refresh()
                             }
                         }
                     }
@@ -246,17 +253,11 @@ struct ArticleListView: View {
 
             Button("刷新订阅源") {
                 Task {
-                    await refreshSource()
+                    await viewModel.refresh()
                 }
             }
             .buttonStyle(.borderedProminent)
         }
-    }
-
-    private func refreshSource() async {
-        let rssViewModel = RSSSourceViewModel()
-        await rssViewModel.refreshSource(source)
-        viewModel.loadArticles()
     }
 
     private var articleList: some View {
@@ -334,7 +335,11 @@ struct ArticleDetailView: View {
     let article: Article
     @ObservedObject var viewModel: ArticleListViewModel
 
-    @State private var content: String?
+    private var content: String? {
+        let value = (viewModel.articles.first { $0.link == article.link } ?? article).content
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return value
+    }
     @State private var isLoadingContent = false
     @State private var showWebpage = false
 
@@ -422,7 +427,7 @@ struct ArticleDetailView: View {
     private func loadContent() {
         isLoadingContent = true
         Task {
-            content = await viewModel.fetchContent(for: article)
+            await viewModel.fetchContent(for: article)
             isLoadingContent = false
         }
     }

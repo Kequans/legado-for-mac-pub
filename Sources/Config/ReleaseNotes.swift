@@ -11,9 +11,21 @@ struct ReleaseNote: Identifiable {
 }
 
 enum AppReleaseInfo {
-    static let currentVersion = "2.0.6"
+    static let currentVersion = "2.0.7"
 
     static let notes: [ReleaseNote] = [
+        ReleaseNote(
+            version: "2.0.7",
+            date: "2026-12-02",
+            title: "订阅刷新与离线阅读修复",
+            summary: "修复 Atom 列表显示为空的问题，改善订阅正文与书籍章节的离线阅读。",
+            changes: [
+                "正确识别 RSS 和 Atom 订阅，按重定向后的网址解析相对链接，并在订阅返回错误页时提示失败。",
+                "修复订阅源启用开关。“刷新全部”只刷新已启用的文章列表，并列出刷新失败的订阅源。",
+                "重新打开订阅文章即可阅读已保存的正文。正文规则提取结果为空时会提示重试。",
+                "手动刷新书籍章节时，收到有效正文后才替换该章缓存。断网或中途切章后仍可读取原有缓存。"
+            ]
+        ),
         ReleaseNote(
             version: "2.0.6",
             date: "2026-11-07",

@@ -12,7 +12,7 @@ swift build
 
 - test_integration.swift：RSS 数据库 CRUD 集成检查。
 - test_rss.swift：RSS 模型和规则基础检查。
-- test_rss_engine.swift：RSS/Atom 文本解析基础检查。
+- test_rss_engine.swift：由 run_dom_regression.sh 编译，使用实际订阅解析器检查 RSS、Atom、空订阅、错误页和相对链接。
 - test_rss_source_json.swift：订阅源 JSON 结构检查。
 - LocalBookImportPerformance.md：本地 TXT/EPUB 按章节读取、阅读页局部导航、缓存清理和备份恢复检查。
 - BookSourceSearchAndImport.md：书源搜索取消、书籍信息回填和 `@put/@get` 规则回归检查。
@@ -41,3 +41,6 @@ swift build
 - 开启系统减少动态效果，确认自定义按压缩放、位移和过渡关闭。
 - 加载网页时观察真实进度条及停止按钮；刷新、返回不应因界面更新重载页面。
 - 断网验证错误提示进入及重试；文章收藏图标立即更新，提取正文时按钮不能重复触发。
+
+
+订阅状态回归：关闭一个源，重新进入后确认仍为关闭，“刷新全部”只请求启用的源。提取一篇正文后退出详情，断网重开应显示已保存正文。让正文规则输出空文本，应提示错误并保留重试入口。

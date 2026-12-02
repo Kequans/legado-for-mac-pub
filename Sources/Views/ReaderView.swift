@@ -1389,24 +1389,24 @@ class ReaderViewModel: ObservableObject {
         for (offset, chapter) in chaptersToRefresh.enumerated() {
             guard refreshID == refreshRequestID, !Task.isCancelled else { return }
             do {
-                // 明确使旧缓存失效；网络失败时下次打开也会重新尝试获取。
-                try chapterContentDAO.delete(chapterUrl: chapter.url)
-
                 let fetchedContent = try await BookSourceEngine.shared.getChapterContent(
                     chapter: chapter,
                     bookSource: bookSource
                 )
 
                 guard refreshID == refreshRequestID, !Task.isCancelled else { return }
-                if offset == 0, currentChapter?.url == chapter.url {
-                    content = applyReplaceRules(to: fetchedContent)
+                guard !fetchedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw BookSourceError.parseError
                 }
-
                 try chapterContentDAO.save(ChapterContent(
                     chapterUrl: chapter.url,
                     bookUrl: bookUrl,
                     content: fetchedContent
                 ))
+                if offset == 0, currentChapter?.url == chapter.url {
+                    content = applyReplaceRules(to: fetchedContent)
+                }
+
                 refreshedCount += 1
                 print("✅ 手动刷新完成: \(chapter.title)")
             } catch {
