@@ -16,7 +16,7 @@ final class LegadoRuleParser {
             let key = String(rule[rule.index(rule.startIndex, offsetBy: 6)..<end])
             let result = JavaScriptEngine.shared.getVariable(key)
             let suffix = String(rule[rule.index(after: end)...])
-            return applyCleanRules(result, cleanRules: RegexCleaner.extractCleanRules(from: suffix).cleanRules)
+            return RegexCleaner.clean(content: result, with: RegexCleaner.extractCleanRules(from: suffix).cleanRules)
         }
         if let put = rule.range(of: "@put:"), let end = rule[put.upperBound...].firstIndex(of: "}") {
             let object = String(rule[put.upperBound...end])
@@ -40,14 +40,14 @@ final class LegadoRuleParser {
                     variables: ["result": try element.outerHtml(), "baseUrl": baseURL], jsLib: jsLib)
             }
             let cleans = RegexCleaner.extractCleanRules(from: parts.dropFirst().isEmpty ? "" : "##" + parts.dropFirst().joined(separator: "##")).cleanRules
-            return applyCleanRules(expanded, cleanRules: cleans)
+            return RegexCleaner.clean(content: expanded, with: cleans)
         }
         let (mainRule, cleanRules) = RegexCleaner.extractCleanRules(from: rule)
         let segments = RuleAnalyzer.splitRule(mainRule)
         if segments.count == 1, let segment = segments.first, segment.mode == .default {
-            return applyCleanRules(try LegacyRuleEvaluator.value(in: element,
+            return RegexCleaner.clean(content: try LegacyRuleEvaluator.value(in: element,
                 rule: cleanRulePrefix(segment.content, mode: segment.mode), baseURL: baseURL),
-                cleanRules: cleanRules).trimmingCharacters(in: .whitespacesAndNewlines)
+                with: cleanRules).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let connectorParts = splitConnector(mainRule)
         if connectorParts.parts.count > 1, let connector = connectorParts.connector {
@@ -55,7 +55,7 @@ final class LegadoRuleParser {
             for part in connectorParts.parts {
                 let result = try value(in: element, rule: part, baseURL: baseURL, jsLib: jsLib)
                 if connector == .or, !result.isEmpty {
-                    return applyCleanRules(result, cleanRules: cleanRules)
+                    return RegexCleaner.clean(content: result, with: cleanRules)
                 }
                 results.append(result)
             }
@@ -68,12 +68,12 @@ final class LegadoRuleParser {
             case .mod:
                 merged = results.joined()
             }
-            return applyCleanRules(merged, cleanRules: cleanRules)
+            return RegexCleaner.clean(content: merged, with: cleanRules)
         }
 
         var result = try element.outerHtml()
 
-        for segment in segments {
+        for (index, segment) in segments.enumerated() {
             let cleanRule = cleanRulePrefix(segment.content, mode: segment.mode)
             switch segment.mode {
             case .js:
@@ -87,30 +87,22 @@ final class LegadoRuleParser {
             case .regex:
                 result = regexValue(from: result, pattern: cleanRule)
             case .default:
-                result = try LegacyRuleEvaluator.value(
-                    html: result,
-                    rule: cleanRule,
-                    baseURL: baseURL
-                )
+                // 提取属性后接 JS 时，第一段仍然要在原节点而非新 Document 上求值。
+                result = index == 0
+                    ? try LegacyRuleEvaluator.value(in: element, rule: cleanRule, baseURL: baseURL)
+                    : try LegacyRuleEvaluator.value(html: result, rule: cleanRule, baseURL: baseURL)
             }
         }
 
-        return applyCleanRules(result, cleanRules: cleanRules)
+        return RegexCleaner.clean(content: result, with: cleanRules)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func value(html: String, rule: String, baseURL: String = "", jsLib: String? = nil) throws -> String {
         let raw = html.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rule.contains("{{"), raw.hasPrefix("{") || raw.hasPrefix("[") {
-            let parts = RuleTemplate.splitClean(rule)
-            let expanded = try RuleTemplate.expand(parts[0]) { expression in
-                if expression.hasPrefix("$.") || expression.hasPrefix("$[") || expression.lowercased().hasPrefix("@json:") {
-                    return try jsonValue(from: html, rule: expression)
-                }
-                return try JavaScriptEngine.shared.evaluateRule(expression,
-                    variables: ["result": html, "baseUrl": baseURL], jsLib: jsLib)
-            }
-            return applyCleanRules(expanded, cleanRules: RegexCleaner.extractCleanRules(from: "##" + parts.dropFirst().joined(separator: "##")).cleanRules)
+        if (raw.hasPrefix("{") || raw.hasPrefix("[")),
+           let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) {
+            return try jsonField(from: object, rule: rule, baseURL: baseURL, jsLib: jsLib, rawResponse: html)
         }
         let document = try SwiftSoup.parse(html, baseURL)
         return try value(in: document, rule: rule, baseURL: baseURL, jsLib: jsLib)
@@ -120,7 +112,7 @@ final class LegadoRuleParser {
         let cleanRule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanRule.hasPrefix("/") || cleanRule.lowercased().hasPrefix("@xpath:") {
             let (main, cleans) = RegexCleaner.extractCleanRules(from: cleanRule)
-            return try XPathRuleEvaluator.values(html: html, rule: main).map { applyCleanRules($0, cleanRules: cleans) }
+            return try XPathRuleEvaluator.values(html: html, rule: main).map { RegexCleaner.clean(content: $0, with: cleans) }
         }
         if isJavaScriptRule(cleanRule) {
             var script = cleanRule
@@ -134,12 +126,12 @@ final class LegadoRuleParser {
         if isJSONRule(cleanRule) || html.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") || html.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[") {
             let (mainRule, cleanRules) = RegexCleaner.extractCleanRules(from: cleanRule)
             let objects = try jsonValues(from: html, rule: mainRule)
-            return objects.map { applyCleanRules(stringify($0), cleanRules: cleanRules) }
+            return objects.map { RegexCleaner.clean(content: stringify($0), with: cleanRules) }
         }
 
         let (mainRule, cleanRules) = RegexCleaner.extractCleanRules(from: cleanRule)
         return try LegacyRuleEvaluator.values(html: html, rule: mainRule, baseURL: baseURL)
-            .map { applyCleanRules($0, cleanRules: cleanRules) }
+            .map { RegexCleaner.clean(content: $0, with: cleanRules) }
     }
 
     static func selectElements(html: String, rule: String, baseURL: String = "") throws -> [Element] {
@@ -172,7 +164,7 @@ final class LegadoRuleParser {
         let object = try JSONSerialization.jsonObject(with: data)
         let (mainRule, cleanRules) = RegexCleaner.extractCleanRules(from: rule)
         let values = try jsonValues(from: object, rule: mainRule)
-        return applyCleanRules(values.map(stringify).joined(separator: "\n"), cleanRules: cleanRules)
+        return RegexCleaner.clean(content: values.map(stringify).joined(separator: "\n"), with: cleanRules)
     }
 
     static func jsonDictionary(from html: String, rule: String) throws -> [String: Any]? {
@@ -185,8 +177,66 @@ final class LegadoRuleParser {
     static func jsonValue(from object: [String: Any], rule: String) throws -> String {
         let (mainRule, cleanRules) = RegexCleaner.extractCleanRules(from: rule)
         let values = try jsonValues(from: object, rule: mainRule)
-        guard let value = values.first else { return "" }
-        return applyCleanRules(stringify(value), cleanRules: cleanRules)
+        return RegexCleaner.clean(content: values.map(stringify).joined(separator: "\n"), with: cleanRules)
+    }
+
+    /// 对单行 JSON 的取值先分段，再以值传递给 JS，不把响应文本拼入脚本源码。
+    static func jsonField(from object: Any, rule: String, baseURL: String, jsLib: String? = nil,
+                          bindings: [String: Any] = [:], rawResponse: String? = nil) throws -> String {
+        guard !rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        var result: String?
+        func variables() -> [String: Any] {
+            var vars = bindings
+            vars["baseUrl"] = baseURL
+            let input = rawResponse ?? stringify(object)
+            vars["html"] = input
+            vars["result"] = result ?? input
+            return vars
+        }
+        for segment in RuleAnalyzer.splitRule(rule) {
+            if segment.mode == .js {
+                var vars = variables()
+                let script = try RuleTemplate.bindJSONFields(in: segment.content, variables: &vars) { path in
+                    let matches = try jsonValues(from: object, rule: path)
+                    // 小数值参与 JS 运算；超出安全整数范围的书籍 ID 保留原始十进制文本。
+                    if matches.count == 1, let number = matches.first as? NSNumber,
+                       abs(number.doubleValue) <= 9_007_199_254_740_991 { return number }
+                    return matches.map(stringify).joined(separator: "\n")
+                }
+                let value = try JavaScriptEngine.shared.evaluate(script, variables: vars, jsLib: jsLib)
+                result = value.isNull || value.isUndefined ? "" : value.toString()
+                continue
+            }
+            let (main, cleans) = RegexCleaner.extractCleanRules(from: segment.content)
+            func read(_ path: String) throws -> String {
+                if !path.contains("{") && !path.contains("||") && !path.hasPrefix("/") && !path.hasPrefix("https://") && !path.hasPrefix("http://") {
+                    return try jsonValues(from: object, rule: path).map(stringify).joined(separator: "\n")
+                }
+                let connection = splitConnector(path)
+                if connection.parts.count > 1, let op = connection.connector, op != .mod {
+                    var fields: [String] = []
+                    for part in connection.parts {
+                        let value = try read(part)
+                        if value.isEmpty { continue }
+                        if op == .or { return value }
+                        fields.append(value)
+                    }
+                    return fields.joined(separator: "\n")
+                }
+                if path.contains("{{") || path.contains("{$.") {
+                    return try RuleTemplate.expand(path, jsonPaths: true) { expression in
+                        if isJSONRule(expression) {
+                            return try jsonValues(from: object, rule: expression).map(stringify).joined(separator: "\n")
+                        }
+                        return try JavaScriptEngine.shared.evaluateRule(expression, variables: variables(), jsLib: jsLib)
+                    }
+                }
+                if path.hasPrefix("https://") || path.hasPrefix("http://") || path.hasPrefix("/") { return path }
+                return try jsonValues(from: object, rule: path).map(stringify).joined(separator: "\n")
+            }
+            result = RegexCleaner.clean(content: try read(main), with: cleans)
+        }
+        return result ?? ""
     }
 
     // MARK: JSONPath
@@ -222,7 +272,9 @@ final class LegadoRuleParser {
                 return result
             }
         }
-        return try JSONPathEvaluator.values(object, path: cleanRulePrefix(rule, mode: .json))
+        // Android getList 直接读取数组。先展开最终一层，再判断 || 是否应尝试下一支。
+        let matches = try JSONPathEvaluator.values(object, path: cleanRulePrefix(rule, mode: .json))
+        return matches.flatMap { ($0 as? [Any]) ?? [$0] }.filter { !($0 is NSNull) }
     }
 
     private static func stringify(_ value: Any) -> String {
@@ -366,19 +418,6 @@ final class LegadoRuleParser {
             return ns.substring(with: match.range(at: 1))
         }
         return ns.substring(with: match.range)
-    }
-
-    private static func applyCleanRules(_ input: String, cleanRules: [(pattern: String, replacement: String)]) -> String {
-        var result = input
-        for cleanRule in cleanRules {
-            guard let regex = try? NSRegularExpression(pattern: cleanRule.pattern, options: [.dotMatchesLineSeparators]) else { continue }
-            result = regex.stringByReplacingMatches(
-                in: result,
-                range: NSRange(location: 0, length: result.utf16.count),
-                withTemplate: cleanRule.replacement
-            )
-        }
-        return result
     }
 
     private static func cleanRulePrefix(_ rule: String, mode: RuleAnalyzer.RuleMode) -> String {

@@ -28,6 +28,32 @@ final class RuleFixtureProtocol: URLProtocol, @unchecked Sendable {
         switch path {
         case "/search":
             reply("<div class='book'><a href='info'>测试书</a></div>", final: "https://fixture.test/mirror/book/")
+        case "/mobile":
+            check(request.httpMethod == "POST", "static search requires POST")
+            let row = "<div class='bookbox'><a>封面</a><h4><a href='/b/1'>同名书</a></h4><p class='author'>甲</p></div>"
+            reply(row + row, final: request.url!.absoluteString)
+        case "/desktop":
+            check(request.httpMethod == "POST", "JSON5 method")
+            reply("<ul class='novelslist2'><li>标题</li><li><a href='/b/1'>同名书</a><span class='s4'>甲</span></li></ul>", final: request.url!.absoluteString)
+        case "/json-search":
+            check(request.url?.query?.removingPercentEncoding == "q=测试&page=1", "JS search keyword and page")
+            reply(#"{"empty":[],"data":{"bookList":[{"title":"甲","id":17,"category":"历史","status":"30"},{"title":"乙","id":18}]}}"#, final: request.url!.absoluteString)
+        case "/script-search":
+            reply(#"{"data":{"books":[{"id":17,"title":"甲"},{"id":18,"title":"乙"}]}}"#, final: request.url!.absoluteString)
+        case "/script-detail":
+            check(request.url?.query == "id=17" && request.value(forHTTPHeaderField: "X-Test") == "fixture", "options survived JS detail URL")
+            reply(#"{"data":{"book":{"id":17,"title":"甲"}}}"#, final: request.url!.absoluteString)
+        case "/books/17":
+            reply(#"{"data":{"title":"甲","book_id":17,"author":"作者"}}"#, final: request.url!.absoluteString)
+        case "/books/17/toc":
+            reply(#"{"data":[{"title":"正文 二","book_id":17,"id":2},{"title":"正文 一","book_id":17,"id":1}]}"#, final: request.url!.absoluteString)
+        case "/chapter/17/1":
+            check(request.httpMethod == "POST", "preserve request options after relative URL resolution")
+            reply(#"{"data":{"content":"前缀甲|乙"}}"#, final: request.url!.absoluteString)
+        case "/bracket-text":
+            reply("[序章]<p>开篇</p>", final: request.url!.absoluteString)
+        case "/class-list":
+            reply("<ul class='cards'><li>排除</li></ul><ul class='extra cards grid'><li><a href='one'>保留</a></li></ul>", final: request.url!.absoluteString)
         case "/info":
             reply("<h1>测试书</h1><a class='toc' href='toc/'>目录</a>", final: "https://fixture.test/mirror/book/info")
         case "/toc":
@@ -128,6 +154,9 @@ func runAdvancedRegression() async throws {
     defer { session.invalidateAndCancel() }
     let network = NetworkManager(session: session)
     let engine = BookSourceEngine(network: network)
+    try await runSearchRegression(engine)
+    try await runCorpusRuleRegression(engine)
+    try await runFieldScriptRegression(engine, network: network)
     var source = BookSource(bookSourceUrl: "https://fixture.test/", bookSourceName: "fixture")
     source.searchUrl = "/search"
     source.ruleSearch = SearchRule(bookList: ".book", name: "a@text", bookUrl: "a@href")
@@ -179,4 +208,200 @@ func runAdvancedRegression() async throws {
 private func tryValueList(_ json: String, _ rule: String) -> [String] {
     do { return try LegadoRuleParser.values(html: json, rule: rule) }
     catch { preconditionFailure("\(rule): \(error)") }
+}
+
+
+@MainActor
+private func runSearchRegression(_ engine: BookSourceEngine) async throws {
+    let base = "https://fixture.test"
+    var mobile = BookSource(bookSourceUrl: " \(base) ", bookSourceName: "移动")
+    mobile.searchUrl = #"/mobile,{"body":"searchkey={{key}}","method":"POST","webView":true}"#
+    mobile.ruleSearch = SearchRule(bookList: ".bookbox", name: "h4@text", author: ".author.0@text", bookUrl: "a.1@href")
+    var desktop = BookSource(bookSourceUrl: base + "#desktop", bookSourceName: "桌面")
+    desktop.searchUrl = "{{cookie.removeCookie(source.getKey())}}\n/desktop,{method:'post',body:'searchkey={{key}}&Submit='}"
+    desktop.ruleSearch = SearchRule(bookList: ".novelslist2@li!0||.l@li", name: "a.0@text", author: ".s4@text",
+                                    coverUrl: "a.0@href<js>java.ajax('/unwanted')</js>img@src", bookUrl: "a.0@href")
+    desktop.ruleBookInfo = BookInfoRule(coverUrl: "img@src")
+    var missing = mobile
+    missing.bookSourceUrl = base + "#missing"
+    missing.ruleSearch?.bookList = ".dynamic-only"
+    var books: [SearchBook] = []
+    var staticMiss = false
+    await engine.searchAll(keyword: "测试", sources: [mobile, desktop, missing]) { _, result in
+        switch result {
+        case .success(let matches): books += matches
+        case .failure(SourceRequestError.staticSearchMiss): staticMiss = true
+        case .failure(let error): preconditionFailure(error.localizedDescription)
+        }
+    }
+    check(staticMiss && books.count == 2, "static fallback and per-source dedup")
+    check(books.allSatisfy { $0.name == "同名书" && $0.author == "甲" && $0.bookUrl == base + "/b/1" }, "search fields")
+    check(books.filter(\.fromStaticResponse).map(\.bookSourceName) == ["移动"], "static response label")
+    check(!RuleFixtureProtocol.paths.contains("/unwanted"), "defer cover request to detail")
+    try await JavaScriptEngine.withScope(bindings: ["source": ["bookSourceUrl": base]]) {
+        let req = try SourceRequest.parse("{{cookie.removeCookie(source.key)}}\n/desktop,{method:'post',body:'q={{key}}'}",
+                                          baseURL: base, keyword: "甲")
+        check(req.request.url?.absoluteString == base + "/desktop" && !req.request.httpShouldHandleCookies, "cookie scope and URL trimming")
+        check(String(data: req.request.httpBody!, encoding: .utf8) == "q=%E7%94%B2", "JSON5 POST body")
+        check(try SourceRequest.parse("https://other.test/", baseURL: base).request.httpShouldHandleCookies, "other hosts unchanged")
+    }
+    check(try SourceRequest.parse("/desktop", baseURL: base).request.httpShouldHandleCookies, "new operation unaffected")
+    for raw in ["/x,{webView:true}", "/x,{webView:true,method:'POST',webJs:'x'}", "/x,{method:'POST',serverID:'x'}",
+                "/x,{webView:true,method:'POST',webViewDelayTime:500}", "/x,{method:'POST',sourceRegex:'x'}"] {
+        do {
+            _ = try SourceRequest.parse(raw, baseURL: base, allowStaticSearch: true)
+            preconditionFailure("unsupported dynamic request: \(raw)")
+        } catch SourceRequestError.unsupported { }
+    }
+    do {
+        _ = try SourceRequest.parse(mobile.searchUrl!, baseURL: base)
+        preconditionFailure("non-search WebView POST must still fail")
+    } catch SourceRequestError.unsupported { }
+    print("PASS: 静态 POST 搜索、同名多源、JSON5、Cookie 隔离、WebView 边界")
+}
+
+
+/// 用模拟响应覆盖共享规则中出现的形态，不读取个人书源、不访问公网。
+private func runCorpusRuleRegression(_ engine: BookSourceEngine) async throws {
+    let base = "https://fixture.test"
+    var source = BookSource(bookSourceUrl: base, bookSourceName: "JSON 列表")
+    source.searchUrl = "@js:'/json-search?q=' + encodeURIComponent(key) + '&page=' + page"
+    source.ruleSearch = SearchRule(bookList: "-$.empty||$.data.bookList", name: "title",
+        kind: "{{$.category}},{{$.status}}@js:result.replace('30','连载')", bookUrl: "$.id@js:'/books/' + result")
+    source.ruleBookInfo = BookInfoRule(init: "$.data", name: "$.title", author: "author", tocUrl: "/books/{$.book_id}/toc")
+    source.ruleToc = TocRule(chapterList: "-$.data", chapterName: "$.title##^正文 ",
+        chapterUrl: "/chapter/{{$.book_id}}/{$.id},{method:'POST',body:'id={{$.id}}'}")
+    source.ruleContent = ContentRule(content: "$.data.content@js:result.replace('|','和')", replaceRegex: "##前缀")
+    let hits = try await engine.search(keyword: "测试", bookSource: source)
+    check(hits.map(\.name) == ["乙", "甲"] && hits.last?.kind == "历史,连载", "JSON array, fallback, order and JS")
+    let hit = try XCTUnwrap(hits.last)
+    check(hit.bookUrl == base + "/books/17", "JSONPath followed by JS")
+    let book = try await engine.getBookInfo(bookUrl: hit.bookUrl, bookSource: source, variable: hit.variable)
+    check(book.name == "甲" && book.author == "作者" && book.tocUrl == base + "/books/17/toc", "JSON detail init and inline path")
+    let chapters = try await engine.getChapterList(book: book, bookSource: source)
+    check(chapters.map(\.title) == ["一", "二"] && chapters.map(\.index) == [0, 1], "reverse chapters after merge")
+    let first = try XCTUnwrap(chapters.first)
+    check(first.url == base + "/chapter/17/1,{method:'POST',body:'id=1'}", "row id and unescaped options")
+    let text = try await engine.getChapterContent(chapter: first, bookSource: source)
+    check(text == "甲和乙", "JSON content JS and cleanup")
+    source.ruleContent = ContentRule(content: "$.missing")
+    do {
+        _ = try await engine.getChapterContent(chapter: first, bookSource: source)
+        preconditionFailure("unrelated JSON object must not become chapter content")
+    } catch BookSourceError.parseError { }
+    var plain = first
+    plain.url = base + "/bracket-text"
+    source.ruleContent = ContentRule(content: "p@text")
+    let plainText = try await engine.getChapterContent(chapter: plain, bookSource: source)
+    check(plainText == "开篇", "bracket-prefixed text is not necessarily JSON")
+    let values = #"{"score":7,"tags":["甲","乙"],"unused":null,"id":12}"#
+    check(try LegadoRuleParser.value(html: values, rule: "{$.score}分&&$.tags") == "7分\n甲\n乙", "embedded field and array")
+    check(try LegadoRuleParser.value(html: values, rule: "$.unused||$.id") == "12", "null branch fallback")
+    check(try LegadoRuleParser.jsonObjects(from: "[{\"name\":\"A\"}]", rule: "$.[*]").count == 1, "explicit root wildcard")
+    check(try LegadoRuleParser.value(html: values, rule: "@js:html === result ? result : ''") == values, "JS sees raw JSON")
+    check(try LegadoRuleParser.value(html: values, rule: "$.tags##(甲|乙)##标签$1###") == "标签甲", "first JSON match only")
+    check(try LegadoRuleParser.value(html: "<p>前12后34</p>", rule: "p@text##([0-9]+)##id=$1###") == "id=12", "first DOM match only")
+    check(try LegadoRuleParser.value(html: "<p>无</p>", rule: "p@text##([0-9]+)##$1###").isEmpty, "missing first match")
+    source.searchUrl = "/class-list"
+    source.ruleSearch = SearchRule(bookList: "+class.cards grid.0@li", name: "a@text", bookUrl: "a@href")
+    let cards = try await engine.search(keyword: "测试", bookSource: source)
+    check(cards.map(\.name) == ["保留"], "compound classes before index")
+    source.ruleToc = TocRule(chapterList: "-a.chapter", chapterName: "text", chapterUrl: "href<js>result + '.html'</js>", nextTocUrl: "option@value")
+    var htmlBook = book
+    htmlBook.tocUrl = base + "/toc"
+    let reversed = try await engine.getChapterList(book: htmlBook, bookSource: source)
+    check(reversed.map(\.title) == ["三", "二", "一"], "reverse across pages")
+    check(reversed.last?.url == base + "/mirror/toc/one.html", "current anchor href before inline JS")
+    print("PASS: JSON 搜索→详情→目录→正文、复合类名、跨页倒序")
+}
+
+
+/// 只模拟规则结构，不加载外部脚本、签名参数或真实请求头。
+private func runFieldScriptRegression(_ engine: BookSourceEngine, network: NetworkManager) async throws {
+    let base = "https://fixture.test"
+    var source = BookSource(bookSourceUrl: base, bookSourceName: "字段脚本")
+    source.searchUrl = """
+        @js:
+        java.put('options', JSON.stringify({headers:{'X-Test':'fixture'}}));
+        '/script-search'
+        """
+    source.ruleSearch = SearchRule(bookList: "data.books", name: "title", bookUrl: """
+        @js:
+        var params = {'id':{{$.id}},'mode':0};
+        '/script-detail?id=' + params.id + ',' + java.get('options')
+        """)
+    source.ruleBookInfo = BookInfoRule(init: "data.book", name: "title", tocUrl: """
+        @js:
+        var params = {'id':{{$.id}}}
+        '/books/' + params.id + '/toc'
+        """)
+    source.ruleToc = TocRule(chapterList: "data", chapterName: "title", chapterUrl: "<js>'/chapter/{{$.book_id}}/{{$.id}}'</js>")
+    let hits = try await engine.search(keyword: "测试", bookSource: source)
+    check(hits.map { SourceRequest.splitOptions($0.bookUrl).address } == [base + "/script-detail?id=17", base + "/script-detail?id=18"], "inline JSON field in JS object")
+    let first = try XCTUnwrap(hits.first)
+    let book = try await engine.getBookInfo(bookUrl: first.bookUrl, bookSource: source, variable: first.variable)
+    check(book.tocUrl == base + "/books/17/toc", "detail template before closing object brace")
+    let chapters = try await engine.getChapterList(book: book, bookSource: source)
+    check(chapters.map(\.url) == [base + "/chapter/17/2", base + "/chapter/17/1"], "quoted chapter template")
+    var scripted = source
+    scripted.ruleSearch?.bookList = "@js:JSON.stringify(JSON.parse(result).data.books)"
+    scripted.ruleSearch?.name = "@js:result.title"
+    let scriptHits = try await engine.search(keyword: "测试", bookSource: scripted)
+    check(scriptHits.map(\.bookUrl) == hits.map(\.bookUrl), "script-returned rows keep java helpers and field bindings")
+    var broken = source
+    broken.ruleSearch?.bookUrl = "@js:var bad = {;"
+    do {
+        _ = try await engine.search(keyword: "测试", bookSource: broken)
+        preconditionFailure("invalid script must not be reported as zero matches")
+    } catch BookSourceError.searchScript(let stage, let error) {
+        check(stage == "书目提取" && error.localizedDescription.contains("SyntaxError"), "search field diagnostic")
+    }
+    broken.searchUrl = "@js:java.ajax('/not-found')"
+    do {
+        _ = try await engine.search(keyword: "测试", bookSource: broken)
+        preconditionFailure("HTTP failure during search URL construction")
+    } catch BookSourceError.searchScript(let stage, let error) {
+        check(stage == "搜索地址" && error.localizedDescription.contains("404"), "search request diagnostic")
+    }
+    try await JavaScriptEngine.withScope(bindings: ["source": ["bookSourceUrl": base]], network: network) {
+        let payload = "');java.put('bad','1');//\"` ${1+1}\\\n书"
+        let row: [String: Any] = ["id": 22292070000065702 as Int64, "nested": ["name":payload]]
+        for script in ["{{$.nested.name}}", "'{{$.nested.name}}'", "\"{{$.nested.name}}\"", "`{{$.nested.name}}`"] {
+            let value = try LegadoRuleParser.jsonField(from: row, rule: "@js:" + script, baseURL: base)
+            check(value == payload, "field is data, not JS")
+        }
+        check(JavaScriptEngine.shared.getVariable("bad").isEmpty, "no script injection")
+        check(try LegadoRuleParser.jsonField(from: row, rule: "@js:String({{$.id}})", baseURL: base) == "22292070000065702", "large identifier preserved")
+        check(try LegadoRuleParser.jsonField(from: ["id": 7], rule: "@js:{{$.id}} + 1", baseURL: base) == "8", "number stays numeric")
+        let multiline = """
+            @js:
+            const suffix = '章';
+            const joinParts = (a,b) => a+b;
+            joinParts(
+                '{{$.missing||$..name}}',
+                suffix
+            )
+            """
+        check(try LegadoRuleParser.jsonField(from: row, rule: multiline, baseURL: base) == payload + "章", "multiline final call and fallback")
+        for _ in 0..<2 {
+            let value = try JavaScriptEngine.shared.evaluateRule("libraryValue", jsLib: "const libraryValue = 7;")
+            check(value == "7", "shared JS library loads once per operation")
+        }
+        do {
+            _ = try JavaScriptEngine.shared.evaluate("throw new Error('private-data');\n''")
+            preconditionFailure("script exception must propagate")
+        } catch { check(!error.localizedDescription.contains("private-data"), "no sensitive script message") }
+        for (script, expected) in [("var bad = {;", "SyntaxError"), ("java.ajax('/not-found')", "404"),
+                                   ("cookie.removeCookie('https://other.test')", "Cookie")] {
+            do {
+                _ = try JavaScriptEngine.shared.evaluate(script, variables: ["baseUrl":base])
+                preconditionFailure("expected JS error: \(expected)")
+            } catch {
+                check(error.localizedDescription.contains(expected), "useful JS error: \(error.localizedDescription)")
+            }
+        }
+        check(try JavaScriptEngine.shared.evaluateRule("1 + 1") == "2", "JS exception does not contaminate next rule")
+        check(try SourceRequest.parse("https://other.test/", baseURL: base).request.httpShouldHandleCookies, "no cross-host cookie changes")
+    }
+    print("PASS: 字段脚本绑定、长 ID、HTTP 错误及跨站 Cookie 隔离")
 }

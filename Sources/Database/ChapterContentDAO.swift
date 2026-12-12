@@ -7,40 +7,42 @@ class ChapterContentDAO {
     
     /// 保存章节内容
     func save(_ content: ChapterContent) throws {
+        try saveAll([content])
+    }
+
+    func saveAll(_ contents: [ChapterContent]) throws {
         guard let db else { throw DatabaseError.notInitialized }
         try db.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO chapter_contents (
-                    chapterUrl, bookUrl, content, cachedTime
-                ) VALUES (?, ?, ?, ?)
-            """, arguments: [
-                content.chapterUrl, content.bookUrl, content.content, content.cachedTime
-            ])
-        }
-    }
-    
-    /// 批量保存章节内容
-    func saveAll(_ contents: [ChapterContent]) throws {
-        try db?.write { db in
             for content in contents {
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO chapter_contents (
-                        chapterUrl, bookUrl, content, cachedTime
-                    ) VALUES (?, ?, ?, ?)
-                """, arguments: [
-                    content.chapterUrl, content.bookUrl, content.content, content.cachedTime
-                ])
+                guard !content.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      try Bool.fetchOne(db, sql: """
+                        SELECT EXISTS(SELECT 1 FROM book_chapters WHERE bookUrl = ? AND url = ?)
+                        """, arguments: [content.bookUrl, content.chapterUrl]) == true
+                else { throw DatabaseError.invalidData }
+                try save(content, in: db)
             }
         }
     }
+
+    func save(_ content: ChapterContent, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO chapter_contents (
+                chapterUrl, bookUrl, content, cachedTime
+            ) VALUES (?, ?, ?, ?)
+        """, arguments: [
+            content.chapterUrl, content.bookUrl, content.content, content.cachedTime
+        ])
+    }
     
     /// 获取章节内容
-    func get(chapterUrl: String) throws -> ChapterContent? {
+    func get(bookUrl: String, chapterUrl: String) throws -> ChapterContent? {
         guard let db = db else { return nil }
         return try db.read { db in
-            try ChapterContent.fetchOne(db, sql: """
-                SELECT * FROM chapter_contents WHERE chapterUrl = ?
-            """, arguments: [chapterUrl])
+            let value = try ChapterContent.fetchOne(db, sql: """
+                SELECT * FROM chapter_contents WHERE bookUrl = ? AND chapterUrl = ?
+            """, arguments: [bookUrl, chapterUrl])
+            guard value?.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return nil }
+            return value
         }
     }
 
@@ -53,8 +55,8 @@ class ChapterContentDAO {
     }
     
     /// 检查章节是否已缓存
-    func isCached(chapterUrl: String) throws -> Bool {
-        return try get(chapterUrl: chapterUrl) != nil
+    func isCached(bookUrl: String, chapterUrl: String) throws -> Bool {
+        return try get(bookUrl: bookUrl, chapterUrl: chapterUrl) != nil
     }
     
     /// 删除书籍的所有缓存内容

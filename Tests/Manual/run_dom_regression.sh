@@ -8,9 +8,9 @@ bin_dir="$(swift build --show-bin-path)"
 swiftc -I "$bin_dir/Modules" -I .build/checkouts/swift-atomics/Sources/_AtomicsShims/include \
   -I .build/checkouts/GRDB.swift/Sources/CSQLite \
   Sources/BookSource/{RSSSourceEngine,BookSourceEngine,LegacyRuleEvaluator,LegadoRuleParser,RuleAnalyzer,RuleConnector,JavaScriptEngine,RuleTemplate,SourceRequest,SourcePagination,JSONPathEvaluator,XPathRuleEvaluator}.swift \
-  Sources/Models/{RSSSource,Book,BookChapter,BookSource}.swift \
-  Sources/Utils/{FileUtils,Config}.swift Sources/Network/NetworkManager.swift \
-  Tests/Manual/DOMRuleRegression.swift Tests/Manual/AdvancedRuleRegression.swift Tests/Manual/test_rss_engine.swift \
+  Sources/Models/*.swift Sources/ViewModels/ReaderViewModel.swift Sources/Config/AppConfig.swift \
+  Sources/Utils/{FileUtils,Config,NotificationExtensions,TXTImporter}.swift Sources/Database/*.swift Sources/Network/NetworkManager.swift \
+  Tests/Manual/SourceCorpusAudit.swift Tests/Manual/ReaderStabilityRegression.swift Tests/Manual/DOMRuleRegression.swift Tests/Manual/AdvancedRuleRegression.swift Tests/Manual/test_rss_engine.swift \
   "$bin_dir"/GRDB.build/*.o "$bin_dir"/SwiftSoup.build/*.o "$bin_dir"/Atomics.build/*.o "$bin_dir"/LRUCache.build/*.o "$bin_dir"/_AtomicsShims.build/src/*.o \
   -o "$bin_dir/dom-rule-regression"
 "$bin_dir/dom-rule-regression"

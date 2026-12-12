@@ -1,19 +1,16 @@
 import SwiftUI
 import AppKit
 
-// PreferenceKey for scroll offset
-struct ScrollOffsetPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
+private struct ReaderViewport: Equatable {
+    let id: UUID
+    let frame: CGRect
+    let height: CGFloat
 }
 
-// PreferenceKey for content height
-struct ContentHeightPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+private struct ReaderViewportKey: PreferenceKey {
+    static var defaultValue: ReaderViewport? { nil }
+    static func reduce(value: inout ReaderViewport?, nextValue: () -> ReaderViewport?) {
+        value = nextValue() ?? value
     }
 }
 
@@ -37,7 +34,7 @@ struct HostingWindowFinder: NSViewRepresentable {
 }
 
 struct ReaderView: View {
-    let book: Book
+    private var book: Book { viewModel.book }
     @StateObject private var viewModel: ReaderViewModel
     @Environment(\.dismiss) var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -55,10 +52,8 @@ struct ReaderView: View {
     @State private var pendingChapterIndex: Int?
     @State private var hostingWindow: NSWindow?
     @State private var windowUpdateTimer: Timer?
-    @State private var scrollViewID = UUID()  // 用于重置ScrollView
     
     init(book: Book) {
-        self.book = book
         _viewModel = StateObject(wrappedValue: ReaderViewModel(book: book))
     }
     
@@ -69,77 +64,17 @@ struct ReaderView: View {
                 .ignoresSafeArea()
             
             ZStack(alignment: .top) {
-                // 阅读内容区域（自适应高度）
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            // 滚动位置锚点（放在最顶部）
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: ScrollOffsetPreferenceKey.self,
-                                    value: geo.frame(in: .global).minY
-                                )
-                            }
-                            .frame(height: 0)
-                            .id("scrollAnchor_0")
-                            
-                            // 章节标题
-                            Text(viewModel.currentChapter?.title ?? "")
-                                .font(.title2)
-                                .bold()
-                                .padding(.top)
-                                .id("chapterTop")
-                            
-                            // 正文内容
-                            Text(viewModel.content)
-                                .font(.system(size: viewModel.fontSize))
-                                .lineSpacing(viewModel.lineSpacing)
-                                .foregroundColor(viewModel.textColor)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    GeometryReader { contentGeo in
-                                        Color.clear.preference(
-                                            key: ContentHeightPreferenceKey.self,
-                                            value: contentGeo.size.height
-                                        )
-                                    }
-                                )
-                                .id("content")
-                        }
-                        .padding()
-                        .frame(width: viewModel.pageWidth)
-                        .frame(maxWidth: .infinity)
+                readingArea
+                if let warning = viewModel.refreshWarning {
+                    HStack {
+                        Text(warning).lineLimit(2)
+                        Button("关闭提示") { viewModel.refreshWarning = nil }
                     }
-                    .onPreferenceChange(ScrollOffsetPreferenceKey.self) { topY in
-                        let offset = max(0, -topY)
-                        viewModel.currentScrollOffset = offset
-                    }
-                    .onPreferenceChange(ContentHeightPreferenceKey.self) { height in
-                        viewModel.contentHeight = height
-                        
-                        // 内容加载完成后恢复滚动位置
-                        if viewModel.shouldRestoreScroll && viewModel.savedScrollPosition > 0 && height > 100 {
-                            let percentage = viewModel.savedScrollPosition / 10000.0
-                            
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                if reduceMotion {
-                                    proxy.scrollTo("content", anchor: UnitPoint(x: 0, y: percentage))
-                                } else {
-                                    withAnimation(.easeOut(duration: 0.22)) {
-                                        proxy.scrollTo("content", anchor: UnitPoint(x: 0, y: percentage))
-                                    }
-                                }
-                                viewModel.shouldRestoreScroll = false
-                                print("📍 [ReaderView] 恢复滚动到 \(Int(percentage * 100))%")
-                            }
-                        }
-                    }
-                    .id(scrollViewID)
-                    .onTapGesture {
-                        toggleToolbar()
-                    }
+                    .padding(10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.top, viewModel.showToolbar ? 84 : 12)
+                    .zIndex(2)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if viewModel.showToolbar {
                     VStack(spacing: 0) {
@@ -160,6 +95,7 @@ struct ReaderView: View {
             // 隐藏的窗口查找器
             HostingWindowFinder { window in
                 self.hostingWindow = window
+                viewModel.bindWindow(window)
             }
             .frame(width: 0, height: 0)
         }
@@ -180,7 +116,7 @@ struct ReaderView: View {
                 currentIndex: viewModel.currentChapterIndex,
                 onSelect: { bookmark in
                     showBookmarks = false
-                    Task { await viewModel.loadChapter(at: bookmark.chapterIndex) }
+                    Task { await viewModel.loadChapter(at: bookmark.chapterIndex, position: bookmark.chapterPos) }
                 },
                 onDelete: { bookmark in
                     viewModel.deleteBookmark(bookmark)
@@ -202,11 +138,20 @@ struct ReaderView: View {
         .onAppear {
             chapterJumpInput = "\(viewModel.currentChapterIndex + 1)"
         }
-        .onDisappear {
-            // 窗口关闭时保存阅读进度（包括滚动位置）
-            viewModel.saveProgress()
-            viewModel.cancelPendingLoads()
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if let window = note.object as? NSWindow, window === hostingWindow { viewModel.setActive(false) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if let window = note.object as? NSWindow, window === hostingWindow { viewModel.setActive(true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            viewModel.close()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .databaseRestored)) { _ in
+            viewModel.close(save: false)
+            dismiss()
+        }
+        .onDisappear { viewModel.close() }
         .onChange(of: viewModel.pageWidth) { _ in
             updateWindowSize()
         }
@@ -214,11 +159,46 @@ struct ReaderView: View {
             updateWindowSize()
         }
         .onChange(of: viewModel.currentChapterIndex) { _ in
-            // 切换章节时标记需要恢复位置
-            viewModel.shouldRestoreScroll = true
-            scrollViewID = UUID()  // 重置ScrollView以触发滚动
             if !isChapterJumpInputFocused {
                 chapterJumpInput = "\(viewModel.currentChapterIndex + 1)"
+            }
+        }
+    }
+
+    private var readingArea: some View {
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(viewModel.currentChapter?.title ?? "")
+                            .font(.title2).bold().padding(.top)
+                        Text(viewModel.content)
+                            .font(.system(size: viewModel.fontSize))
+                            .lineSpacing(viewModel.lineSpacing)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .foregroundColor(viewModel.textColor)
+                    .padding()
+                    .frame(width: viewModel.pageWidth)
+                    .frame(maxWidth: .infinity)
+                    .background(GeometryReader { page in
+                        if let id = viewModel.displayID {
+                            Color.clear.preference(key: ReaderViewportKey.self, value: ReaderViewport(
+                                id: id, frame: page.frame(in: .named("readerScroll")), height: viewport.size.height))
+                        }
+                    })
+                    .id("document")
+                }
+                .coordinateSpace(name: "readerScroll")
+                .onPreferenceChange(ReaderViewportKey.self) { value in
+                    guard let value else { return }
+                    if let fraction = viewModel.measureScroll(id: value.id, offset: -value.frame.minY,
+                                                             document: value.frame.height, viewport: value.height) {
+                        proxy.scrollTo("document", anchor: UnitPoint(x: 0.5, y: fraction))
+                    }
+                }
+                .id(viewModel.displayID)
+                .onTapGesture { toggleToolbar() }
             }
         }
     }
@@ -274,6 +254,7 @@ struct ReaderView: View {
             }) {
                 Image(systemName: "bookmark")
             }
+            .disabled(viewModel.displayID == nil)
             .help("添加书签")
 
             Button(action: { showBookmarks = true }) {
@@ -623,6 +604,7 @@ struct ReaderSettingsView: View {
     @State private var heightText = ""
     @State private var fontSizeText = ""
     @State private var lineSpacingText = ""
+    @State private var recordingMonitor: Any?
     @State private var isRecordingPrevious = false
     @State private var isRecordingNext = false
     @FocusState private var isWidthFocused: Bool
@@ -949,6 +931,7 @@ struct ReaderSettingsView: View {
                 }
             }
         }
+        .onDisappear { stopRecording() }
         .onAppear {
             widthText = "\(Int(viewModel.pageWidth))"
             heightText = "\(Int(viewModel.pageHeight))"
@@ -1011,9 +994,17 @@ struct ReaderSettingsView: View {
         case next
     }
 
+    private func stopRecording() {
+        if let recordingMonitor { NSEvent.removeMonitor(recordingMonitor) }
+        recordingMonitor = nil
+        isRecordingPrevious = false
+        isRecordingNext = false
+    }
+
     private func recordShortcut(for target: ShortcutTarget) {
-        var monitor: Any?
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        guard let window = NSApp.keyWindow else { stopRecording(); return }
+        recordingMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard let window, event.window === window, window.isKeyWindow else { return event }
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let keyCode = event.keyCode
 
@@ -1026,10 +1017,7 @@ struct ReaderSettingsView: View {
             let keyString = self.keyCodeToString(keyCode)
             let newShortcut = KeyboardShortcut(key: keyString, modifiers: modifierStrings)
 
-            // 移除监听器
-            if let monitor = monitor {
-                NSEvent.removeMonitor(monitor)
-            }
+            stopRecording()
 
             // 更新快捷键
             DispatchQueue.main.async {
@@ -1069,757 +1057,6 @@ struct ReaderSettingsView: View {
             }
             return "unknown"
         }
-    }
-}
-
-// ViewModel
-@MainActor
-class ReaderViewModel: ObservableObject {
-    @Published var chapters: [BookChapter] = []
-    @Published var bookmarks: [Bookmark] = []
-    @Published var currentChapterIndex: Int = 0
-    @Published var currentChapter: BookChapter?
-    @Published var content: String = "正在加载..."
-    @Published private(set) var isRefreshingChapters = false
-    @Published var showToolbar: Bool = true {
-        didSet { saveConfig() }
-    }
-
-    var canRefreshChapterContent: Bool {
-        !book.isLocal && !chapters.isEmpty && currentChapter != nil
-    }
-
-    /// 目录弹层和底部 Slider 只展示当前章节附近的窗口，完整章节数组仅用于索引和精确跳转。
-    var chapterWindowStartIndex: Int {
-        guard !chapters.isEmpty else { return 0 }
-        let safeIndex = min(max(currentChapterIndex, 0), chapters.count - 1)
-        return max(0, safeIndex - 10)
-    }
-
-    var chapterWindowEndIndex: Int {
-        guard !chapters.isEmpty else { return 0 }
-        let safeIndex = min(max(currentChapterIndex, 0), chapters.count - 1)
-        return min(chapters.count - 1, safeIndex + 10)
-    }
-
-    var nearbyChapters: [BookChapter] {
-        guard !chapters.isEmpty else { return [] }
-        return Array(chapters[chapterWindowStartIndex...chapterWindowEndIndex])
-    }
-    
-    // 阅读设置
-    @Published var pageWidth: CGFloat = 900 {
-        didSet { saveConfig() }
-    }
-    @Published var pageHeight: CGFloat = 800 {
-        didSet { saveConfig() }
-    }
-    @Published var fontSize: CGFloat = 18 {
-        didSet { saveConfig() }
-    }
-    @Published var lineSpacing: CGFloat = 8 {
-        didSet { saveConfig() }
-    }
-    @Published var backgroundColor: Color = .white {
-        didSet { saveConfig() }
-    }
-    @Published var textColor: Color = .black {
-        didSet { saveConfig() }
-    }
-    @Published var previousChapterShortcut: KeyboardShortcut = .leftArrow {
-        didSet {
-            saveConfig()
-            setupKeyboardShortcuts()
-        }
-    }
-    @Published var nextChapterShortcut: KeyboardShortcut = .rightArrow {
-        didSet {
-            saveConfig()
-            setupKeyboardShortcuts()
-        }
-    }
-
-    // 滚动位置
-    @Published var savedScrollPosition: CGFloat = 0  // 保存的滚动百分比（0-10000）
-    var shouldRestoreScroll: Bool = false  // 是否需要恢复滚动位置
-    var currentScrollOffset: CGFloat = 0  // 当前滚动偏移量
-    var contentHeight: CGFloat = 0  // 内容高度
-
-    private var book: Book
-    private let bookSourceDAO = BookSourceDAO()
-    private let bookChapterDAO = BookChapterDAO()
-    private let bookDAO = BookDAO()
-    private let chapterContentDAO = ChapterContentDAO()
-    private let readingDataDAO = ReadingDataDAO()
-    private var isLoadingConfig = false  // 防止加载配置时触发保存
-    private var chapterRequestID = UUID()
-    private var refreshRequestID = UUID()
-    private var preloadTask: Task<Void, Never>?  // 预加载任务
-    private var lastPreloadStartIndex: Int = -1  // 上次预加载的起始章节索引
-    private var keyboardMonitor: Any?  // 快捷键监听器
-    private let sessionStartedAt = Date()
-    
-    init(book: Book) {
-        self.book = book
-        self.currentChapterIndex = book.durChapterIndex
-        self.savedScrollPosition = CGFloat(book.durChapterPos)
-        self.shouldRestoreScroll = (book.durChapterPos > 0)
-        print("📖 [ReaderView] 初始化 - book.durChapterIndex: \(book.durChapterIndex), durChapterPos: \(book.durChapterPos), 书名: \(book.name)")
-        loadConfig()
-        setupKeyboardShortcuts()
-    }
-    
-    func initialize() async {
-        print("📖 [ReaderView] 开始初始化")
-        loadBookmarks()
-
-        // 优先使用已经保存的目录，打开阅读器时不必重复请求网络；目录为空时再刷新。
-        if book.isLocal {
-            _ = await loadChaptersFromNetwork()
-        } else {
-            chapters = (try? bookChapterDAO.getChapters(bookUrl: book.bookUrl)) ?? []
-            if chapters.isEmpty {
-                _ = await loadChaptersFromNetwork()
-            }
-        }
-        
-        // 确保索引有效
-        if !chapters.isEmpty && currentChapterIndex >= chapters.count {
-            currentChapterIndex = max(0, min(currentChapterIndex, chapters.count - 1))
-        }
-        
-        // 加载当前章节
-        if !chapters.isEmpty {
-            await loadChapter(at: currentChapterIndex)
-        } else {
-            content = "暂无章节"
-        }
-    }
-    
-    @discardableResult
-    func loadChaptersFromNetwork() async -> Bool {
-        // 本地书籍从数据库加载章节
-        if book.isLocal {
-            print("📚 本地书籍，从数据库加载章节列表 - 书名: \(book.name)")
-            do {
-                let cachedChapters = try bookChapterDAO.getChapters(bookUrl: book.bookUrl)
-                if !cachedChapters.isEmpty {
-                    chapters = cachedChapters
-                    print("✅ 从数据库加载了 \(chapters.count) 个章节")
-                    return true
-                } else {
-                    print("❌ 数据库中没有章节")
-                    return false
-                }
-            } catch {
-                print("❌ 从数据库加载章节失败: \(error)")
-                return false
-            }
-        }
-
-        print("🔄 开始从网络加载章节列表 - 书名: \(book.name)")
-        do {
-            if let bookSource = try bookSourceDAO.get(bookSourceUrl: book.origin) {
-                let fetchedChapters = try await BookSourceEngine.shared.getChapterList(book: book, bookSource: bookSource)
-                print("📦 获取到 \(fetchedChapters.count) 个章节")
-
-                // 保存到数据库
-                try bookChapterDAO.saveAll(fetchedChapters)
-                chapters = fetchedChapters
-                print("✅ 章节列表已保存到数据库")
-
-                // 更新书籍章节数
-                var updatedBook = book
-                updatedBook.totalChapterNum = chapters.count
-                try bookDAO.save(updatedBook)
-                return true
-            } else {
-                print("❌ 找不到书源: \(book.origin)")
-                // 尝试从数据库加载章节
-                let cachedChapters = try bookChapterDAO.getChapters(bookUrl: book.bookUrl)
-                if !cachedChapters.isEmpty {
-                    chapters = cachedChapters
-                    print("📦 从数据库加载了 \(chapters.count) 个章节")
-                    return true
-                } else {
-                    print("❌ 数据库中也没有章节")
-                    return false
-                }
-            }
-        } catch {
-            print("❌ 加载章节列表失败: \(error)")
-            // 尝试从数据库加载章节
-            do {
-                let cachedChapters = try bookChapterDAO.getChapters(bookUrl: book.bookUrl)
-                if !cachedChapters.isEmpty {
-                    chapters = cachedChapters
-                    print("📦 从数据库加载了 \(chapters.count) 个章节")
-                    return true
-                } else {
-                    print("❌ 数据库中也没有章节")
-                    return false
-                }
-            } catch {
-                print("❌ 从数据库加载章节也失败: \(error)")
-                return false
-            }
-        }
-    }
-    
-    func loadChapter(at index: Int) async {
-        guard index >= 0 && index < chapters.count else { 
-            content = "章节索引越界"
-            return 
-        }
-        
-        cancelPendingLoads()
-        let requestID = chapterRequestID
-        currentChapterIndex = index
-        currentChapter = chapters[index]
-        content = "正在加载..."
-        
-        // 如果是切换到不同章节，重置滚动位置；如果是同一章节，保持当前位置
-        if index != book.durChapterIndex || savedScrollPosition == 0 {
-            savedScrollPosition = 0
-        }
-        
-        // 加载章节内容
-        if book.isLocal {
-            if let localContent = currentChapter.flatMap({
-                FileUtils.readLocalChapterContent(bookUrl: book.bookUrl, chapter: $0)
-            }) {
-                content = localContent.isEmpty ? "章节内容为空" : applyReplaceRules(to: localContent)
-                print("📖 从本地章节源文件读取: \(currentChapter?.title ?? "未知章节")")
-            } else {
-                content = "无法读取本地章节内容"
-            }
-        } else {
-            // 先尝试从缓存加载
-            await loadChapterFromCacheOrNetwork()
-            
-            // 旧章节请求完成后不能启动新章节的预加载。
-            guard requestID == chapterRequestID, !Task.isCancelled else { return }
-            await preloadNextChaptersIfNeeded()
-        }
-    }
-    
-    /// 从缓存或网络加载章节
-    private func loadChapterFromCacheOrNetwork() async {
-        guard let chapter = currentChapter else { return }
-        
-        do {
-            // 先尝试从缓存加载
-            if let cached = try chapterContentDAO.get(chapterUrl: chapter.url) {
-                content = applyReplaceRules(to: cached.content)
-                print("📦 从缓存加载章节: \(chapter.title)")
-                return
-            }
-            
-            // 缓存未命中，从网络加载
-            await loadChapterFromNetwork()
-        } catch {
-            print("加载章节失败: \(error)")
-            await loadChapterFromNetwork()
-        }
-    }
-    
-    @discardableResult
-    func loadChapterFromNetwork() async -> Bool {
-        guard let chapter = currentChapter else { return false }
-        let requestID = chapterRequestID
-        let bookUrl = book.bookUrl
-
-        do {
-            if let bookSource = try bookSourceDAO.get(bookSourceUrl: book.origin) {
-                let fetchedContent = try await BookSourceEngine.shared.getChapterContent(chapter: chapter, bookSource: bookSource)
-                guard requestID == chapterRequestID, !Task.isCancelled else { return false }
-                content = applyReplaceRules(to: fetchedContent)
-
-                // 保存到缓存
-                let chapterContent = ChapterContent(
-                    chapterUrl: chapter.url,
-                    bookUrl: bookUrl,
-                    content: fetchedContent
-                )
-                try? chapterContentDAO.save(chapterContent)
-                print("💾 章节已缓存: \(chapter.title)")
-                return true
-            } else {
-                print("❌ 找不到书源: \(book.origin)")
-                content = "找不到书源"
-                return false
-            }
-        } catch {
-            guard requestID == chapterRequestID, !Task.isCancelled else { return false }
-            print("加载章节内容失败: \(error)")
-            content = "加载失败: \(error.localizedDescription)"
-            return false
-        }
-    }
-
-    /// 忽略已有缓存，重新获取当前章节和配置数量的后续章节。
-    func refreshCurrentAndFollowingChapters() async {
-        guard canRefreshChapterContent, !isRefreshingChapters,
-              chapters.indices.contains(currentChapterIndex) else { return }
-
-        let startIndex = currentChapterIndex
-        let preloadCount = max(0, MainAppConfig.load().preloadChapterCount)
-        let endIndex = startIndex + min(chapters.count - startIndex - 1, preloadCount)
-        let chaptersToRefresh = Array(chapters[startIndex...endIndex])
-
-        guard let bookSource = try? bookSourceDAO.get(bookSourceUrl: book.origin) else {
-            content = "找不到书源"
-            return
-        }
-
-        cancelPendingLoads()
-        let refreshID = refreshRequestID
-        let bookUrl = book.bookUrl
-        isRefreshingChapters = true
-        defer {
-            if refreshID == refreshRequestID { isRefreshingChapters = false }
-        }
-
-        lastPreloadStartIndex = startIndex
-        content = "正在重新获取章节..."
-
-        print("🔁 开始手动刷新本章及后续 \(chaptersToRefresh.count - 1) 章")
-        var refreshedCount = 0
-
-        for (offset, chapter) in chaptersToRefresh.enumerated() {
-            guard refreshID == refreshRequestID, !Task.isCancelled else { return }
-            do {
-                let fetchedContent = try await BookSourceEngine.shared.getChapterContent(
-                    chapter: chapter,
-                    bookSource: bookSource
-                )
-
-                guard refreshID == refreshRequestID, !Task.isCancelled else { return }
-                guard !fetchedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw BookSourceError.parseError
-                }
-                try chapterContentDAO.save(ChapterContent(
-                    chapterUrl: chapter.url,
-                    bookUrl: bookUrl,
-                    content: fetchedContent
-                ))
-                if offset == 0, currentChapter?.url == chapter.url {
-                    content = applyReplaceRules(to: fetchedContent)
-                }
-
-                refreshedCount += 1
-                print("✅ 手动刷新完成: \(chapter.title)")
-            } catch {
-                guard refreshID == refreshRequestID, !Task.isCancelled else { return }
-                if offset == 0, currentChapter?.url == chapter.url {
-                    content = "刷新失败: \(error.localizedDescription)"
-                }
-                print("⚠️ 手动刷新失败: \(chapter.title) - \(error)")
-            }
-
-            if offset + 1 < chaptersToRefresh.count {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-        }
-
-        print("🎉 手动刷新结束：成功 \(refreshedCount)/\(chaptersToRefresh.count) 章")
-    }
-    
-    /// 检查是否需要预加载
-    private func preloadNextChaptersIfNeeded() async {
-        let config = MainAppConfig.load()
-        let preloadCount = config.preloadChapterCount
-        
-        // 首次预加载或已经阅读完上次预加载的范围
-        let shouldPreload = lastPreloadStartIndex < 0 || 
-                           currentChapterIndex >= lastPreloadStartIndex + preloadCount
-        
-        if shouldPreload {
-            lastPreloadStartIndex = currentChapterIndex
-            await preloadNextChapters()
-        } else {
-            print("⏸️ 无需预加载：当前第\(currentChapterIndex + 1)章，上次预加载范围：\(lastPreloadStartIndex + 1)-\(lastPreloadStartIndex + preloadCount)章")
-        }
-    }
-    
-    /// 预加载后续章节
-    private func preloadNextChapters() async {
-        // 取消之前的预加载任务
-        preloadTask?.cancel()
-        
-        let startIndex = currentChapterIndex
-        let chapterSnapshot = chapters
-        let bookUrl = book.bookUrl
-        let origin = book.origin
-        // 创建新的预加载任务，章节范围不随阅读导航变化。
-        preloadTask = Task {
-            let config = MainAppConfig.load()
-            let preloadCount = config.preloadChapterCount
-            
-            guard let bookSource = try? bookSourceDAO.get(bookSourceUrl: origin) else {
-                return
-            }
-            
-            // 计算实际可预加载的章节数（不超过剩余章节）
-            let remainingChapters = chapterSnapshot.count - startIndex - 1
-            let actualPreloadCount = min(preloadCount, remainingChapters)
-            
-            if actualPreloadCount <= 0 {
-                print("📚 已是最后一章，无需预加载")
-                return
-            }
-            
-            print("🔄 开始预加载后续 \(actualPreloadCount) 章（剩余 \(remainingChapters) 章）")
-            
-            for offset in 1...actualPreloadCount {
-                // 检查任务是否被取消
-                if Task.isCancelled { break }
-                
-                let nextIndex = startIndex + offset
-                guard nextIndex < chapterSnapshot.count else { break }
-                
-                let chapter = chapterSnapshot[nextIndex]
-                
-                // 检查是否已缓存
-                if let isCached = try? chapterContentDAO.isCached(chapterUrl: chapter.url),
-                   isCached {
-                    print("⏭️ 章节已缓存，跳过: \(chapter.title)")
-                    continue
-                }
-                
-                // 从网络加载并缓存
-                do {
-                    let fetchedContent = try await BookSourceEngine.shared.getChapterContent(
-                        chapter: chapter,
-                        bookSource: bookSource
-                    )
-
-                    // 请求期间可能收到手动刷新并取消本任务，取消后不得再写入旧结果。
-                    guard !Task.isCancelled else { break }
-                    
-                    let chapterContent = ChapterContent(
-                        chapterUrl: chapter.url,
-                        bookUrl: bookUrl,
-                        content: fetchedContent
-                    )
-                    try? chapterContentDAO.save(chapterContent)
-                    print("✅ 预加载完成: \(chapter.title)")
-                    
-                    // 添加小延迟避免请求过快
-                    try? await Task.sleep(nanoseconds: 500_000_000) // 0.5秒
-                } catch {
-                    print("⚠️ 预加载失败: \(chapter.title) - \(error)")
-                }
-            }
-            
-            if !Task.isCancelled {
-                print("🎉 预加载完成")
-            }
-        }
-    }
-    
-    func previousChapter() async {
-        if currentChapterIndex > 0 {
-            await loadChapter(at: currentChapterIndex - 1)
-        }
-    }
-    
-    func nextChapter() async {
-        if currentChapterIndex < chapters.count - 1 {
-            await loadChapter(at: currentChapterIndex + 1)
-        }
-    }
-    
-    func saveProgress() {
-        // 计算滚动百分比
-        if contentHeight > 0 {
-            let scrollPercentage = (currentScrollOffset / contentHeight) * 10000
-            savedScrollPosition = max(0, min(10000, scrollPercentage))
-            print("📊 [ReaderView] 滚动数据 - 偏移: \(Int(currentScrollOffset)), 内容高度: \(Int(contentHeight)), 百分比: \(Int(savedScrollPosition)/100)%")
-        }
-        
-        var updatedBook = book
-        updatedBook.durChapterIndex = currentChapterIndex
-        updatedBook.durChapterTitle = currentChapter?.title
-        updatedBook.durChapterTime = Int64(Date().timeIntervalSince1970)
-        updatedBook.durChapterPos = Int(savedScrollPosition)
-        
-        print("💾 [ReaderView] 保存进度 - 章节索引: \(currentChapterIndex), 滚动位置: \(Int(savedScrollPosition)), 章节标题: \(currentChapter?.title ?? "未知"), 书名: \(book.name)")
-        
-        do {
-            try bookDAO.save(updatedBook)
-            book = updatedBook
-            let elapsed = max(1, Int64(Date().timeIntervalSince(sessionStartedAt)))
-            try? readingDataDAO.saveReadRecord(ReadRecord(bookName: book.name, readTime: elapsed))
-            print("✅ [ReaderView] 进度保存成功")
-        } catch {
-            print("❌ [ReaderView] 保存进度失败: \(error)")
-        }
-    }
-
-    func loadBookmarks() {
-        bookmarks = (try? readingDataDAO.getBookmarks(bookUrl: book.bookUrl)) ?? []
-    }
-
-    func addBookmarkFromCurrentChapter() {
-        guard let chapter = currentChapter else { return }
-        let excerpt = content
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let bookmark = Bookmark(
-            bookUrl: book.bookUrl,
-            bookName: book.name,
-            chapterIndex: currentChapterIndex,
-            chapterPos: Int(savedScrollPosition),
-            chapterName: chapter.title,
-            bookText: String(excerpt.prefix(120)),
-            content: content
-        )
-        do {
-            try readingDataDAO.saveBookmark(bookmark)
-            bookmarks.insert(bookmark, at: 0)
-        } catch {
-            print("❌ 保存书签失败: \(error)")
-        }
-    }
-
-    func deleteBookmark(_ bookmark: Bookmark) {
-        do {
-            try readingDataDAO.deleteBookmark(id: bookmark.id)
-            bookmarks.removeAll { $0.id == bookmark.id }
-        } catch {
-            print("❌ 删除书签失败: \(error)")
-        }
-    }
-
-    private func applyReplaceRules(to value: String) -> String {
-        readingDataDAO.applyReplaceRules(to: value, bookUrl: book.bookUrl)
-    }
-    
-    // 字体大小调整方法
-    func increaseFontSize() {
-        if fontSize < 32 {
-            fontSize += 1
-        }
-    }
-    
-    func decreaseFontSize() {
-        if fontSize > 12 {
-            fontSize -= 1
-        }
-    }
-    
-    func setFontSize(_ size: CGFloat) {
-        fontSize = max(12, min(32, size))
-    }
-    
-    // 页面宽度调整方法
-    func increasePageWidth() {
-        if pageWidth < 1400 {
-            pageWidth += 50
-        }
-    }
-    
-    func decreasePageWidth() {
-        if pageWidth > 600 {
-            pageWidth -= 50
-        }
-    }
-    
-    func setPageWidth(_ width: Double) {
-        pageWidth = CGFloat(max(600, min(1400, width)))
-    }
-    
-    // 页面高度调整方法
-    func increasePageHeight() {
-        if pageHeight < 1200 {
-            pageHeight += 50
-        }
-    }
-    
-    func decreasePageHeight() {
-        if pageHeight > 400 {
-            pageHeight -= 50
-        }
-    }
-    
-    func setPageHeight(_ height: Double) {
-        pageHeight = CGFloat(max(300, min(1200, height)))
-    }
-    
-    /// 使已经发出的请求失效；即使底层网络晚返回，也不能更新页面或缓存。
-    func cancelPendingLoads() {
-        chapterRequestID = UUID()
-        refreshRequestID = UUID()
-        isRefreshingChapters = false
-        preloadTask?.cancel()
-        preloadTask = nil
-        lastPreloadStartIndex = -1
-    }
-
-    /// 换源后重新加载
-    func reloadWithNewSource(_ newBook: Book) async {
-        cancelPendingLoads()
-        // 更新book引用
-        let oldIndex = currentChapterIndex
-        
-        // 重新初始化
-        book = newBook
-        currentChapterIndex = newBook.durChapterIndex
-        savedScrollPosition = CGFloat(newBook.durChapterPos)
-        
-        // 清空章节缓存并重新加载
-        chapters = []
-        
-        do {
-            // 加载章节列表
-            chapters = try bookChapterDAO.getChapters(bookUrl: newBook.bookUrl)
-            
-            if chapters.isEmpty {
-                // 从网络获取新书源的章节
-                await loadChaptersFromNetwork()
-            }
-            
-            // 加载当前章节
-            if !chapters.isEmpty {
-                // 尽量恢复到相同章节
-                let targetIndex = min(oldIndex, chapters.count - 1)
-                await loadChapter(at: targetIndex)
-                print("✅ 换源成功，加载到第 \(targetIndex + 1) 章")
-            } else {
-                content = "新书源暂无章节"
-            }
-        } catch {
-            print("❌ 换源后加载失败: \(error)")
-            content = "换源后加载失败: \(error.localizedDescription)"
-        }
-    }
-    
-    // MARK: - 配置管理
-    
-    /// 加载配置
-    private func loadConfig() {
-        isLoadingConfig = true
-        let config = ReaderConfig.load()
-
-        pageWidth = config.pageWidth
-        pageHeight = config.pageHeight
-        fontSize = config.fontSize
-        lineSpacing = config.lineSpacing
-        backgroundColor = config.getBackgroundColor()
-        textColor = config.getTextColor()
-        showToolbar = config.showToolbar
-        previousChapterShortcut = config.previousChapterShortcut
-        nextChapterShortcut = config.nextChapterShortcut
-
-        isLoadingConfig = false
-        print("已加载阅读器配置")
-    }
-
-    /// 保存配置
-    private func saveConfig() {
-        guard !isLoadingConfig else { return }  // 加载配置时不保存
-
-        let config = ReaderConfig(
-            pageWidth: pageWidth,
-            pageHeight: pageHeight,
-            fontSize: fontSize,
-            lineSpacing: lineSpacing,
-            backgroundColor: ReaderConfig.colorToHex(backgroundColor),
-            textColor: ReaderConfig.colorToHex(textColor),
-            showToolbar: showToolbar,
-            previousChapterShortcut: previousChapterShortcut,
-            nextChapterShortcut: nextChapterShortcut
-        )
-        config.save()
-    }
-
-    // MARK: - 快捷键管理
-
-    private func setupKeyboardShortcuts() {
-        removeKeyboardShortcuts()
-
-        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self else { return event }
-
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let keyCode = event.keyCode
-
-            if self.matchesShortcut(keyCode: keyCode, modifiers: modifiers, shortcut: self.previousChapterShortcut) {
-                Task { @MainActor in
-                    await self.previousChapter()
-                }
-                return nil
-            }
-
-            if self.matchesShortcut(keyCode: keyCode, modifiers: modifiers, shortcut: self.nextChapterShortcut) {
-                Task { @MainActor in
-                    await self.nextChapter()
-                }
-                return nil
-            }
-
-            return event
-        }
-    }
-
-    private func removeKeyboardShortcuts() {
-        if let monitor = keyboardMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyboardMonitor = nil
-        }
-    }
-
-    deinit {
-        if let monitor = keyboardMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-        preloadTask?.cancel()
-    }
-
-    private func matchesShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, shortcut: KeyboardShortcut) -> Bool {
-        let keyMatches = keyCodeMatches(keyCode, key: shortcut.key)
-        let modifiersMatch = modifiersMatch(modifiers, expected: shortcut.modifiers)
-        return keyMatches && modifiersMatch
-    }
-
-    private func keyCodeMatches(_ keyCode: UInt16, key: String) -> Bool {
-        switch key {
-        case "leftArrow": return keyCode == 123
-        case "rightArrow": return keyCode == 124
-        case "upArrow": return keyCode == 126
-        case "downArrow": return keyCode == 125
-        case "pageUp": return keyCode == 116
-        case "pageDown": return keyCode == 121
-        case "space": return keyCode == 49
-        case "return": return keyCode == 36
-        case "escape": return keyCode == 53
-        default:
-            if key.count == 1, let char = key.lowercased().first {
-                let charCode = Int(char.asciiValue ?? 0)
-                if charCode >= 97 && charCode <= 122 {
-                    let expectedKeyCode = UInt16(charCode - 97)
-                    return keyCode == expectedKeyCode
-                }
-            }
-            return false
-        }
-    }
-
-    private func modifiersMatch(_ actual: NSEvent.ModifierFlags, expected: [String]) -> Bool {
-        var expectedFlags: NSEvent.ModifierFlags = []
-        for modifier in expected {
-            switch modifier {
-            case "command": expectedFlags.insert(.command)
-            case "option": expectedFlags.insert(.option)
-            case "control": expectedFlags.insert(.control)
-            case "shift": expectedFlags.insert(.shift)
-            default: break
-            }
-        }
-
-        let relevantFlags: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-        return actual.intersection(relevantFlags) == expectedFlags
     }
 }
 
@@ -1992,84 +1229,20 @@ struct SourceSwitcherView: View {
             print("🔍 开始搜索其他书源，书名: \(book.name)")
 
             let otherSources = sources.filter { $0.bookSourceUrl != book.origin }
-            let maxConcurrent = min(6, otherSources.count)
-            await withTaskGroup(of: (Int, [SearchBook]).self) { group in
-                var nextSourceIndex = 0
-                var activeTasks = 0
-
-                while activeTasks < maxConcurrent, nextSourceIndex < otherSources.count {
-                    let source = otherSources[nextSourceIndex]
-                    let sourceIndex = nextSourceIndex
-                    nextSourceIndex += 1
-                    activeTasks += 1
-
-                    group.addTask {
-                        do {
-                            let results = try await BookSourceEngine.shared.search(
-                                keyword: keyword,
-                                bookSource: source
-                            )
-                            let exactMatches = results.filter {
-                                $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == keyword.lowercased()
-                            }
-                            if !exactMatches.isEmpty {
-                                print("✅ 书源【\(source.bookSourceName)】找到 \(exactMatches.count) 个完全匹配")
-                            }
-                            return (sourceIndex, exactMatches)
-                        } catch {
-                            if !Task.isCancelled {
-                                print("❌ 书源【\(source.bookSourceName)】搜索失败: \(error.localizedDescription)")
-                            }
-                            return (sourceIndex, [])
-                        }
+            await BookSourceEngine.shared.searchAll(keyword: keyword, sources: otherSources) { source, result in
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .success(let books):
+                    let matches = books.filter {
+                        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == keyword.lowercased()
                     }
+                    if !matches.isEmpty {
+                        searchResults.append(contentsOf: matches)
+                        searchResults.sort { $0.bookSourceName < $1.bookSourceName }
+                    }
+                case .failure(let error):
+                    print("❌ 书源【\(source.bookSourceName)】搜索失败: \(error.localizedDescription)")
                 }
-
-                while activeTasks > 0 {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        break
-                    }
-                    guard let (_, results) = await group.next() else { break }
-                    activeTasks -= 1
-
-                    if !results.isEmpty {
-                        await MainActor.run {
-                            searchResults.append(contentsOf: results)
-                            searchResults.sort { $0.bookSourceName < $1.bookSourceName }
-                        }
-                    }
-
-                    if nextSourceIndex < otherSources.count && !Task.isCancelled {
-                        let source = otherSources[nextSourceIndex]
-                        let sourceIndex = nextSourceIndex
-                        nextSourceIndex += 1
-                        activeTasks += 1
-
-                        group.addTask {
-                            do {
-                                let results = try await BookSourceEngine.shared.search(
-                                    keyword: keyword,
-                                    bookSource: source
-                                )
-                                let exactMatches = results.filter {
-                                    $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == keyword.lowercased()
-                                }
-                                if !exactMatches.isEmpty {
-                                    print("✅ 书源【\(source.bookSourceName)】找到 \(exactMatches.count) 个完全匹配")
-                                }
-                                return (sourceIndex, exactMatches)
-                            } catch {
-                                if !Task.isCancelled {
-                                    print("❌ 书源【\(source.bookSourceName)】搜索失败: \(error.localizedDescription)")
-                                }
-                                return (sourceIndex, [])
-                            }
-                        }
-                    }
-                }
-
-                group.cancelAll()
             }
 
             guard !Task.isCancelled else {
@@ -2104,7 +1277,7 @@ struct SourceSwitcherView: View {
         let chaptersSuccess = await viewModel.loadChaptersFromNetwork()
 
         if !chaptersSuccess {
-            errorMessage = "刷新失败：无法加载章节列表"
+            errorMessage = viewModel.refreshWarning ?? "刷新失败：无法加载章节列表"
             isRefreshing = false
             return
         }
@@ -2149,9 +1322,12 @@ struct SourceSwitcherView: View {
             }
             
             // 保留原有的阅读进度
-            newBook.durChapterIndex = book.durChapterIndex
-            newBook.durChapterPos = book.durChapterPos
-            newBook.durChapterTime = book.durChapterTime
+            guard !viewModel.isClosed else { return }
+            viewModel.saveProgress()
+            newBook.durChapterIndex = viewModel.currentChapterIndex
+            newBook.durChapterTitle = viewModel.currentChapter?.title
+            newBook.durChapterPos = viewModel.book.durChapterPos
+            newBook.durChapterTime = viewModel.book.durChapterTime
             
             // 更新书籍信息
             let bookDAO = BookDAO()

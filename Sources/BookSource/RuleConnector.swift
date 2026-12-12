@@ -157,58 +157,39 @@ class RegexCleaner {
         return rule.contains("##")
     }
 
-    /// 提取规则和净化表达式
-    /// - Parameter rule: 完整规则
-    /// - Returns: (主规则, 净化表达式数组)
-    static func extractCleanRules(from rule: String) -> (mainRule: String, cleanRules: [(pattern: String, replacement: String)]) {
-        let parts = RuleTemplate.splitClean(rule)
-
-        guard parts.count >= 2 else {
-            return (rule, [])
-        }
-
-        let mainRule = parts[0]
-        var cleanRules: [(String, String)] = []
-
-        // 处理净化规则（##pattern##replacement##pattern##replacement...）
-        var i = 1
-        while i < parts.count {
-            let pattern = parts[i]
-
-            // 如果有replacement
-            let replacement: String
-            if i + 1 < parts.count {
-                replacement = parts[i + 1]
-                i += 2
-            } else {
-                // 没有replacement，默认为空字符串
-                replacement = ""
-                i += 1
-            }
-
-            cleanRules.append((pattern, replacement))
-        }
-
-        return (mainRule, cleanRules)
+    struct CleanRule {
+        let pattern: String
+        let replacement: String
+        let firstOnly: Bool
     }
 
-    /// 应用净化规则
-    /// - Parameters:
-    ///   - content: 要净化的内容
-    ///   - cleanRules: 净化规则数组
-    /// - Returns: 净化后的内容
-    static func clean(content: String, with cleanRules: [(pattern: String, replacement: String)]) -> String {
-        var result = content
+    static func extractCleanRules(from rule: String) -> (mainRule: String, cleanRules: [CleanRule]) {
+        guard hasCleanRule(in: rule) else { return (rule, []) }
+        let parts = RuleTemplate.splitClean(rule)
+        // Android 的“字段##正则##替换###”只返回第一个匹配的替换值，不保留前后文本。
+        if parts.count == 4, parts[3] == "#" {
+            return (parts[0], [CleanRule(pattern: parts[1], replacement: parts[2], firstOnly: true)])
+        }
+        let rules = stride(from: 1, to: parts.count, by: 2).map { index in
+            CleanRule(pattern: parts[index], replacement: index + 1 < parts.count ? parts[index + 1] : "", firstOnly: false)
+        }
+        return (parts[0], rules)
+    }
 
-        for (pattern, replacement) in cleanRules {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+    static func clean(content: String, with cleanRules: [CleanRule]) -> String {
+        var result = content
+        for rule in cleanRules {
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.dotMatchesLineSeparators]) else {
                 continue
             }
-
             let range = NSRange(location: 0, length: result.utf16.count)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
+            if rule.firstOnly {
+                guard let match = regex.firstMatch(in: result, range: range) else { return "" }
+                result = regex.replacementString(for: match, in: result, offset: 0, template: rule.replacement)
+            } else {
+                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: rule.replacement)
+            }
         }
-
         return result
     }
 }
@@ -253,19 +234,7 @@ class RegexOnlyOneParser {
             return nil
         }
 
-        // 如果有replacement，进行替换
-        if replacement != "$0" {
-            let matchedString = nsContent.substring(with: match.range)
-            let result = regex.stringByReplacingMatches(
-                in: matchedString,
-                range: NSRange(location: 0, length: matchedString.utf16.count),
-                withTemplate: replacement
-            )
-            return result
-        }
-
-        // 否则返回整个匹配
-        return nsContent.substring(with: match.range)
+        return regex.replacementString(for: match, in: content, offset: 0, template: replacement)
     }
 }
 

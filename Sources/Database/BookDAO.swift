@@ -7,106 +7,87 @@ class BookDAO {
     
     // 插入或更新书籍
     func save(_ book: Book) throws {
-        guard let db else { throw DatabaseError.notInitialized }
-        try db.write { db in
-            // 使用 UPSERT 保留单条书籍记录的完整字段。旧实现只更新了少数列，
-            // 网络刷新后会丢失自定义简介、标签、封面和排序信息。
-            try db.execute(sql: """
-                INSERT INTO books (
-                    bookUrl, tocUrl, origin, originName, name, author,
-                    kind, customTag, coverUrl, customCoverUrl, localCoverPath, intro, customIntro,
-                    type, "group", latestChapterTitle, latestChapterTime,
-                    lastCheckTime, lastCheckCount, totalChapterNum,
-                    durChapterTitle, durChapterIndex, durChapterPos, durChapterTime,
-                    wordCount, canUpdate, "order", originOrder, variable, skipDetailPage
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(bookUrl) DO UPDATE SET
-                    tocUrl = excluded.tocUrl,
-                    origin = excluded.origin,
-                    originName = excluded.originName,
-                    name = excluded.name,
-                    author = excluded.author,
-                    kind = excluded.kind,
-                    customTag = excluded.customTag,
-                    coverUrl = excluded.coverUrl,
-                    customCoverUrl = excluded.customCoverUrl,
-                    localCoverPath = excluded.localCoverPath,
-                    intro = excluded.intro,
-                    customIntro = excluded.customIntro,
-                    type = excluded.type,
-                    "group" = excluded."group",
-                    latestChapterTitle = excluded.latestChapterTitle,
-                    latestChapterTime = excluded.latestChapterTime,
-                    lastCheckTime = excluded.lastCheckTime,
-                    lastCheckCount = excluded.lastCheckCount,
-                    totalChapterNum = excluded.totalChapterNum,
-                    durChapterTitle = excluded.durChapterTitle,
-                    durChapterIndex = excluded.durChapterIndex,
-                    durChapterPos = excluded.durChapterPos,
-                    durChapterTime = excluded.durChapterTime,
-                    wordCount = excluded.wordCount,
-                    canUpdate = excluded.canUpdate,
-                    "order" = excluded."order",
-                    originOrder = excluded.originOrder,
-                    variable = excluded.variable,
-                    skipDetailPage = excluded.skipDetailPage
-            """, arguments: [
-                book.bookUrl, book.tocUrl, book.origin, book.originName,
-                book.name, book.author, book.kind, book.customTag,
-                book.coverUrl, book.customCoverUrl, book.localCoverPath, book.intro, book.customIntro,
-                book.type.rawValue, book.group, book.latestChapterTitle, book.latestChapterTime,
-                book.lastCheckTime, book.lastCheckCount, book.totalChapterNum,
-                book.durChapterTitle, book.durChapterIndex, book.durChapterPos, book.durChapterTime,
-                book.wordCount, book.canUpdate, book.order, book.originOrder, book.variable, book.skipDetailPage
-            ])
-        }
+        try saveAll([book])
     }
 
     func saveAll(_ books: [Book]) throws {
         guard let db else { throw DatabaseError.notInitialized }
         try db.write { db in
-            for book in books {
-                try db.execute(sql: """
-                    INSERT INTO books (
-                        bookUrl, tocUrl, origin, originName, name, author,
-                        kind, customTag, coverUrl, customCoverUrl, localCoverPath, intro, customIntro,
-                        type, "group", latestChapterTitle, latestChapterTime,
-                        lastCheckTime, lastCheckCount, totalChapterNum,
-                        durChapterTitle, durChapterIndex, durChapterPos, durChapterTime,
-                        wordCount, canUpdate, "order", originOrder, variable, skipDetailPage
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(bookUrl) DO UPDATE SET
-                        tocUrl = excluded.tocUrl, origin = excluded.origin, originName = excluded.originName,
-                        name = excluded.name, author = excluded.author, kind = excluded.kind,
-                        customTag = excluded.customTag, coverUrl = excluded.coverUrl,
-                        customCoverUrl = excluded.customCoverUrl, localCoverPath = excluded.localCoverPath,
-                        intro = excluded.intro, customIntro = excluded.customIntro, type = excluded.type,
-                        "group" = excluded."group", latestChapterTitle = excluded.latestChapterTitle,
-                        latestChapterTime = excluded.latestChapterTime, lastCheckTime = excluded.lastCheckTime,
-                        lastCheckCount = excluded.lastCheckCount, totalChapterNum = excluded.totalChapterNum,
-                        durChapterTitle = excluded.durChapterTitle, durChapterIndex = excluded.durChapterIndex,
-                        durChapterPos = excluded.durChapterPos, durChapterTime = excluded.durChapterTime,
-                        wordCount = excluded.wordCount, canUpdate = excluded.canUpdate,
-                        "order" = excluded."order", originOrder = excluded.originOrder,
-                        variable = excluded.variable, skipDetailPage = excluded.skipDetailPage
-                """, arguments: [
-                    book.bookUrl, book.tocUrl, book.origin, book.originName, book.name, book.author,
-                    book.kind, book.customTag, book.coverUrl, book.customCoverUrl, book.localCoverPath,
-                    book.intro, book.customIntro, book.type.rawValue, book.group,
-                    book.latestChapterTitle, book.latestChapterTime, book.lastCheckTime,
-                    book.lastCheckCount, book.totalChapterNum, book.durChapterTitle,
-                    book.durChapterIndex, book.durChapterPos, book.durChapterTime, book.wordCount,
-                    book.canUpdate, book.order, book.originOrder, book.variable, book.skipDetailPage
-                ])
-            }
+            for book in books { try save(book, in: db) }
         }
     }
-    
+
+    func save(_ book: Book, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT INTO books (
+                bookUrl, tocUrl, origin, originName, name, author,
+                kind, customTag, coverUrl, customCoverUrl, localCoverPath, intro, customIntro,
+                type, "group", latestChapterTitle, latestChapterTime,
+                lastCheckTime, lastCheckCount, totalChapterNum,
+                durChapterTitle, durChapterIndex, durChapterPos, durChapterTime,
+                wordCount, canUpdate, "order", originOrder, variable, skipDetailPage
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bookUrl) DO UPDATE SET
+                tocUrl = excluded.tocUrl, origin = excluded.origin, originName = excluded.originName,
+                name = excluded.name, author = excluded.author, kind = excluded.kind,
+                customTag = excluded.customTag, coverUrl = excluded.coverUrl,
+                customCoverUrl = excluded.customCoverUrl, localCoverPath = excluded.localCoverPath,
+                intro = excluded.intro, customIntro = excluded.customIntro, type = excluded.type,
+                "group" = excluded."group", latestChapterTitle = excluded.latestChapterTitle,
+                latestChapterTime = excluded.latestChapterTime, lastCheckTime = excluded.lastCheckTime,
+                lastCheckCount = excluded.lastCheckCount, totalChapterNum = excluded.totalChapterNum,
+                durChapterTitle = excluded.durChapterTitle, durChapterIndex = excluded.durChapterIndex,
+                durChapterPos = excluded.durChapterPos, durChapterTime = excluded.durChapterTime,
+                wordCount = excluded.wordCount, canUpdate = excluded.canUpdate,
+                "order" = excluded."order", originOrder = excluded.originOrder,
+                variable = excluded.variable, skipDetailPage = excluded.skipDetailPage
+        """, arguments: [
+            book.bookUrl, book.tocUrl, book.origin, book.originName, book.name, book.author,
+            book.kind, book.customTag, book.coverUrl, book.customCoverUrl, book.localCoverPath,
+            book.intro, book.customIntro, book.type.rawValue, book.group,
+            book.latestChapterTitle, book.latestChapterTime, book.lastCheckTime,
+            book.lastCheckCount, book.totalChapterNum, book.durChapterTitle,
+            book.durChapterIndex, book.durChapterPos, book.durChapterTime, book.wordCount,
+            book.canUpdate, book.order, book.originOrder, book.variable, book.skipDetailPage
+        ])
+    }
+
+    /// 不做 UPSERT：旧窗口不得把已删除的书重新插入或覆盖其他元数据。
+    @discardableResult
+    func updateProgress(chapter: BookChapter, position: Int, time: Int64) throws -> Bool {
+        guard let db else { throw DatabaseError.notInitialized }
+        return try db.write { db in
+            try db.execute(sql: """
+                UPDATE books SET durChapterIndex = ?, durChapterTitle = ?, durChapterPos = ?, durChapterTime = ?
+                WHERE bookUrl = ? AND EXISTS (
+                    SELECT 1 FROM book_chapters WHERE bookUrl = ? AND url = ? AND "index" = ?
+                )
+                """, arguments: [chapter.index, chapter.title, position, time, chapter.bookUrl,
+                                  chapter.bookUrl, chapter.url, chapter.index])
+            return db.changesCount > 0
+        }
+    }
+
+    func updateCover(bookUrl: String, coverUrl: String, path: String) throws {
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
+            try db.execute(sql: "UPDATE books SET localCoverPath = ? WHERE bookUrl = ? AND coverUrl = ?",
+                           arguments: [path, bookUrl, coverUrl])
+        }
+    }
+
+    func updateSkipDetail(bookUrl: String, skip: Bool) throws {
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
+            try db.execute(sql: "UPDATE books SET skipDetailPage = ? WHERE bookUrl = ?", arguments: [skip, bookUrl])
+        }
+    }
+
     // 获取所有书籍
     func getAll() throws -> [Book] {
         guard let db = db else { return [] }
         return try db.read { db in
-            try Book.fetchAll(db, sql: "SELECT * FROM books ORDER BY lastCheckTime DESC")
+            try Book.fetchAll(db, sql: "SELECT * FROM books ORDER BY durChapterTime DESC")
         }
     }
     
@@ -120,7 +101,11 @@ class BookDAO {
     
     // 删除书籍
     func delete(bookUrl: String) throws {
-        try db?.write { db in
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
+            try db.execute(sql: "DELETE FROM bookmarks WHERE bookUrl = ?", arguments: [bookUrl])
+            try db.execute(sql: "DELETE FROM chapter_contents WHERE bookUrl = ?", arguments: [bookUrl])
+            try db.execute(sql: "DELETE FROM book_chapters WHERE bookUrl = ?", arguments: [bookUrl])
             try db.execute(sql: "DELETE FROM books WHERE bookUrl = ?", arguments: [bookUrl])
         }
     }

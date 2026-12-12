@@ -10,18 +10,14 @@ class DatabaseManager {
     private init() {}
     
     // 初始化数据库
-    func initialize() {
+    func initialize(in directory: URL? = nil) {
         if dbQueue != nil { return }
         do {
             let fileManager = Foundation.FileManager()
-            let appSupportURL = try fileManager.url(
-                for: Foundation.FileManager.SearchPathDirectory.applicationSupportDirectory,
-                in: Foundation.FileManager.SearchPathDomainMask.userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-            
-            let legadoURL = appSupportURL.appendingPathComponent("Legado", isDirectory: true)
+            let legadoURL = try directory ?? fileManager.url(
+                for: .applicationSupportDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: true
+            ).appendingPathComponent("Legado", isDirectory: true)
             try fileManager.createDirectory(at: legadoURL, withIntermediateDirectories: true)
             
             let dbURL = legadoURL.appendingPathComponent("legado.db")
@@ -32,6 +28,8 @@ class DatabaseManager {
             try migrateDatabase()
             print("数据库初始化成功: \(dbURL.path)")
         } catch {
+            dbQueue = nil
+            databaseURL = nil
             print("数据库初始化失败: \(error)")
         }
     }
@@ -39,6 +37,10 @@ class DatabaseManager {
     // 创建表
     private func createTables() throws {
         try dbQueue?.write { db in
+            // 恢复时只提交已写完的本地书籍目录代号；无记录的老库沿用 Books/。
+            try db.create(table: "book_storage", ifNotExists: true) { t in
+                t.column("generation", .text).primaryKey()
+            }
             // 书籍表
             try db.create(table: "books", ifNotExists: true) { t in
                 t.column("bookUrl", .text).primaryKey()
@@ -108,21 +110,7 @@ class DatabaseManager {
             }
             
             // 章节表
-            try db.create(table: "book_chapters", ifNotExists: true) { t in
-                t.column("url", .text).primaryKey()
-                t.column("title", .text).notNull()
-                t.column("bookUrl", .text).notNull().indexed()
-                t.column("index", .integer).notNull()
-                t.column("isVip", .boolean).notNull().defaults(to: false)
-                t.column("isPay", .boolean).notNull().defaults(to: false)
-                t.column("resourceUrl", .text)
-                t.column("tag", .text)
-                t.column("start", .integer)
-                t.column("end", .integer)
-                t.column("variable", .text)
-                t.column("startFragmentId", .text)
-                t.column("endFragmentId", .text)
-            }
+            try createChapters(in: db)
             
             // 书签表
             try db.create(table: "bookmarks", ifNotExists: true) { t in
@@ -159,12 +147,7 @@ class DatabaseManager {
             }
             
             // 章节内容缓存表
-            try db.create(table: "chapter_contents", ifNotExists: true) { t in
-                t.column("chapterUrl", .text).primaryKey()
-                t.column("bookUrl", .text).notNull().indexed()
-                t.column("content", .text).notNull()
-                t.column("cachedTime", .integer).notNull()
-            }
+            try createContents(in: db)
 
             // 订阅源表
             try db.create(table: "rss_sources", ifNotExists: true) { t in
@@ -209,9 +192,58 @@ class DatabaseManager {
         }
     }
     
+    private func createChapters(in db: Database) throws {
+        try db.create(table: "book_chapters", ifNotExists: true) { t in
+            t.column("url", .text).notNull()
+            t.column("title", .text).notNull()
+            t.column("bookUrl", .text).notNull()
+            t.column("index", .integer).notNull()
+            t.column("isVip", .boolean).notNull().defaults(to: false)
+            t.column("isPay", .boolean).notNull().defaults(to: false)
+            t.column("resourceUrl", .text)
+            t.column("tag", .text)
+            t.column("start", .integer)
+            t.column("end", .integer)
+            t.column("variable", .text)
+            t.column("startFragmentId", .text)
+            t.column("endFragmentId", .text)
+            t.primaryKey(["bookUrl", "url"])
+        }
+    }
+
+    private func createContents(in db: Database) throws {
+        try db.create(table: "chapter_contents", ifNotExists: true) { t in
+            t.column("chapterUrl", .text).notNull()
+            t.column("bookUrl", .text).notNull()
+            t.column("content", .text).notNull()
+            t.column("cachedTime", .integer).notNull()
+            t.primaryKey(["bookUrl", "chapterUrl"])
+        }
+    }
+
     // 数据库迁移
     private func migrateDatabase() throws {
         try dbQueue?.write { db in
+            // 旧版 URL 是全库主键。重建时不丢弃旧库中序号相同的不同章节。
+            if try db.primaryKey("book_chapters").columns == ["url"] {
+                try db.execute(sql: "ALTER TABLE book_chapters RENAME TO old_book_chapters")
+                try createChapters(in: db)
+                try db.execute(sql: """
+                    INSERT INTO book_chapters (url,title,bookUrl,"index",isVip,isPay,resourceUrl,tag,start,end,variable,startFragmentId,endFragmentId)
+                    SELECT url,title,bookUrl,"index",isVip,isPay,resourceUrl,tag,start,end,variable,startFragmentId,endFragmentId FROM old_book_chapters;
+                    DROP TABLE old_book_chapters;
+                    """)
+            }
+            if try db.primaryKey("chapter_contents").columns == ["chapterUrl"] {
+                try db.execute(sql: "ALTER TABLE chapter_contents RENAME TO old_chapter_contents")
+                try createContents(in: db)
+                try db.execute(sql: """
+                    INSERT INTO chapter_contents (chapterUrl,bookUrl,content,cachedTime)
+                    SELECT chapterUrl,bookUrl,content,cachedTime FROM old_chapter_contents;
+                    DROP TABLE old_chapter_contents;
+                    """)
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS chapters_by_index ON book_chapters(bookUrl, \"index\")")
             // 检查并添加skipDetailPage列（如果不存在）
             if try !db.columns(in: "books").contains(where: { $0.name == "skipDetailPage" }) {
                 try db.execute(sql: """
@@ -234,9 +266,18 @@ class DatabaseManager {
         databaseURL?.deletingLastPathComponent()
     }
 
-    /// 清空可由用户重新生成的数据。
-    /// 备份恢复会先验证备份文件，再在一个事务中调用此方法。
-    func clearUserData() throws {
+    func booksDirectory() throws -> URL {
+        guard let dbQueue, let root = dataDirectoryURL else { throw DatabaseError.notInitialized }
+        let books = root.appendingPathComponent("Books", isDirectory: true)
+        return try dbQueue.read { db in
+            guard let value = try String.fetchOne(db, sql: "SELECT generation FROM book_storage") else { return books }
+            guard let id = UUID(uuidString: value) else { throw DatabaseError.invalidData }
+            return books.appendingPathComponent(id.uuidString, isDirectory: true)
+        }
+    }
+
+    /// 清空和重建在调用方同一笔事务中完成，不允许单独提交清空操作。
+    func replaceUserData(generation: UUID, insert: (Database) throws -> Void) throws {
         guard let dbQueue else { throw DatabaseError.notInitialized }
         try dbQueue.write { db in
             try db.execute(sql: "DELETE FROM articles")
@@ -248,6 +289,27 @@ class DatabaseManager {
             try db.execute(sql: "DELETE FROM replace_rules")
             try db.execute(sql: "DELETE FROM books")
             try db.execute(sql: "DELETE FROM book_sources")
+            try db.execute(sql: "DELETE FROM book_storage")
+            try db.execute(sql: "INSERT INTO book_storage VALUES (?)", arguments: [generation.uuidString])
+            try insert(db)
+        }
+    }
+}
+
+/// 数据库错误
+enum DatabaseError: Error, LocalizedError {
+    case notInitialized
+    case invalidData
+    case shortDirectory
+
+    var errorDescription: String? {
+        switch self {
+        case .notInitialized:
+            return "数据库未初始化"
+        case .shortDirectory:
+            return "新目录比原目录短，已保留原目录"
+        case .invalidData:
+            return "无效的数据"
         }
     }
 }

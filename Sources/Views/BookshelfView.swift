@@ -244,7 +244,7 @@ class BookshelfViewModel: ObservableObject {
         let result = await Task.detached(priority: .userInitiated) { () -> Result<[Book], Error> in
             do {
                 // 数据库读取放到后台，避免刷新书架时阻塞主线程交互。
-                let loadedBooks = try BookDAO().getAll().sorted { $0.lastCheckTime > $1.lastCheckTime }
+                let loadedBooks = try BookDAO().getAll()
                 return .success(loadedBooks)
             } catch {
                 return .failure(error)
@@ -266,9 +266,6 @@ class BookshelfViewModel: ObservableObject {
         do {
             // 删除书籍及关联的章节数据
             try bookDAO.delete(bookUrl: book.bookUrl)
-            try? BookChapterDAO().deleteChapters(bookUrl: book.bookUrl)
-            try? ChapterContentDAO().deleteContents(bookUrl: book.bookUrl)
-            try? ReadingDataDAO().deleteBookmarks(bookUrl: book.bookUrl)
             FileUtils.clearBookCache(bookUrl: book.bookUrl)
             books.removeAll { $0.id == book.id }
             print("✅ 已删除书籍及章节: \(book.name)")
@@ -281,16 +278,7 @@ class BookshelfViewModel: ObservableObject {
         print("📂 [BookshelfView] 打开书籍 - 书名: \(book.name), 当前索引: \(book.durChapterIndex)")
         // 从数据库重新加载书籍以获取最新的阅读进度
         do {
-            if var freshBook = try bookDAO.get(bookUrl: book.bookUrl) {
-                // 更新lastCheckTime为当前时间，使其排到书架首位
-                freshBook.lastCheckTime = Int64(Date().timeIntervalSince1970)
-                try? bookDAO.save(freshBook)
-                
-                // 立即刷新书架排序
-                Task {
-                    await loadBooks()
-                }
-                
+            if let freshBook = try bookDAO.get(bookUrl: book.bookUrl) {
                 print("✅ [BookshelfView] 从数据库加载书籍 - durChapterIndex: \(freshBook.durChapterIndex), skipDetailPage: \(freshBook.skipDetailPage)")
                 AppState.shared.selectedBook = freshBook
                 AppState.shared.isReading = true

@@ -16,6 +16,7 @@ swift build
 - test_rss_source_json.swift：订阅源 JSON 结构检查。
 - LocalBookImportPerformance.md：本地 TXT/EPUB 按章节读取、阅读页局部导航、缓存清理和备份恢复检查。
 - BookSourceSearchAndImport.md：书源搜索取消、书籍信息回填和 `@put/@get` 规则回归检查。
+- ReaderStabilityRegression.swift：由 `run_dom_regression.sh` 编译，使用临时旧库、真实 DAO 和阅读器 ViewModel，验证目录迁移、续读、书签、TXT、离线刷新与恢复失败回滚。不读取实际书架。
 - ReaderChapterRefresh.md：阅读器强制刷新当前章节和后续缓存章节的手工检查。
 
 历史脚本中的绝对路径和旧日志仅用于追溯，新增测试应使用仓库相对路径。
@@ -23,6 +24,14 @@ swift build
 运行 `bash Tests/Manual/run_dom_regression.sh` 验证 Android DOM 规则兼容性（11 项离线断言，不依赖 XCTest）。
 
 `AdvancedRuleRegression.swift` 随 `run_dom_regression.sh` 运行，覆盖模板、查询语法、JS 隔离和内存网络请求/分页/取消。无需访问公网。
+
+### 可选：本地书源规则集审计
+
+```bash
+LEGADO_SOURCE_CORPUS=../shareBookSource.json bash Tests/Manual/run_dom_regression.sh
+```
+
+`SourceCorpusAudit.swift` 只读解码本地 JSON，从文本源抽取限定语法的简单列表路径，构造两条模拟数据检查搜索和目录。不能正确读取两条时回归失败。还会对含通用 JSON 字段模板的详情、目录和章节链接脚本调用 `JSCheckScriptSyntax`，对照绑定前后的语法通过数。分母为命中语法的规则条数或脚本片段数，不是站点联网可用率。该检查不运行文件中的 JS，不发请求，不把书源写入数据库；不要提交样本文件。未设置变量时仍会执行内置模拟响应与临时库测试。
 
 ### 订阅网页手工验证
 

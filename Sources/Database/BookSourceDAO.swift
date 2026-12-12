@@ -7,51 +7,54 @@ class BookSourceDAO {
     
     // 保存书源
     func save(_ bookSource: BookSource) throws {
-        try db?.write { db in
-            let encoder = JSONEncoder()
-            
-            // 将规则对象转换为JSON字符串
-            let ruleExploreJson = try? encoder.encode(bookSource.ruleExplore)
-            let ruleSearchJson = try? encoder.encode(bookSource.ruleSearch)
-            let ruleBookInfoJson = try? encoder.encode(bookSource.ruleBookInfo)
-            let ruleTocJson = try? encoder.encode(bookSource.ruleToc)
-            let ruleContentJson = try? encoder.encode(bookSource.ruleContent)
-            let ruleReviewJson = try? encoder.encode(bookSource.ruleReview)
-            
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO book_sources (
-                    bookSourceUrl, bookSourceName, bookSourceGroup, bookSourceType,
-                    bookUrlPattern, customOrder, enabled, enabledExplore,
-                    header, loginUrl, loginUi, loginCheckJs, coverDecodeJs,
-                    concurrentRate, enabledCookieJar, jsLib, bookSourceComment,
-                    variableComment, lastUpdateTime, respondTime, weight,
-                    exploreUrl, exploreScreen, ruleExplore,
-                    searchUrl, ruleSearch, ruleBookInfo, ruleToc, ruleContent, ruleReview
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
-                bookSource.bookSourceUrl, bookSource.bookSourceName, bookSource.bookSourceGroup,
-                bookSource.bookSourceType, bookSource.bookUrlPattern, bookSource.customOrder,
-                bookSource.enabled, bookSource.enabledExplore, bookSource.header,
-                bookSource.loginUrl, bookSource.loginUi, bookSource.loginCheckJs,
-                bookSource.coverDecodeJs, bookSource.concurrentRate, bookSource.enabledCookieJar,
-                bookSource.jsLib, bookSource.bookSourceComment, bookSource.variableComment,
-                bookSource.lastUpdateTime, bookSource.respondTime, bookSource.weight,
-                bookSource.exploreUrl, bookSource.exploreScreen,
-                ruleExploreJson.flatMap { String(data: $0, encoding: .utf8) },
-                bookSource.searchUrl,
-                ruleSearchJson.flatMap { String(data: $0, encoding: .utf8) },
-                ruleBookInfoJson.flatMap { String(data: $0, encoding: .utf8) },
-                ruleTocJson.flatMap { String(data: $0, encoding: .utf8) },
-                ruleContentJson.flatMap { String(data: $0, encoding: .utf8) },
-                ruleReviewJson.flatMap { String(data: $0, encoding: .utf8) }
-            ])
-        }
+        try saveAll([bookSource])
+    }
+
+    func save(_ bookSource: BookSource, in db: Database) throws {
+        let encoder = JSONEncoder()
+
+        // 将规则对象转换为JSON字符串
+        let ruleExploreJson = try encoder.encode(bookSource.ruleExplore)
+        let ruleSearchJson = try encoder.encode(bookSource.ruleSearch)
+        let ruleBookInfoJson = try encoder.encode(bookSource.ruleBookInfo)
+        let ruleTocJson = try encoder.encode(bookSource.ruleToc)
+        let ruleContentJson = try encoder.encode(bookSource.ruleContent)
+        let ruleReviewJson = try encoder.encode(bookSource.ruleReview)
+
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO book_sources (
+                bookSourceUrl, bookSourceName, bookSourceGroup, bookSourceType,
+                bookUrlPattern, customOrder, enabled, enabledExplore,
+                header, loginUrl, loginUi, loginCheckJs, coverDecodeJs,
+                concurrentRate, enabledCookieJar, jsLib, bookSourceComment,
+                variableComment, lastUpdateTime, respondTime, weight,
+                exploreUrl, exploreScreen, ruleExplore,
+                searchUrl, ruleSearch, ruleBookInfo, ruleToc, ruleContent, ruleReview
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [
+            bookSource.bookSourceUrl, bookSource.bookSourceName, bookSource.bookSourceGroup,
+            bookSource.bookSourceType, bookSource.bookUrlPattern, bookSource.customOrder,
+            bookSource.enabled, bookSource.enabledExplore, bookSource.header,
+            bookSource.loginUrl, bookSource.loginUi, bookSource.loginCheckJs,
+            bookSource.coverDecodeJs, bookSource.concurrentRate, bookSource.enabledCookieJar,
+            bookSource.jsLib, bookSource.bookSourceComment, bookSource.variableComment,
+            bookSource.lastUpdateTime, bookSource.respondTime, bookSource.weight,
+            bookSource.exploreUrl, bookSource.exploreScreen,
+            String(decoding: ruleExploreJson, as: UTF8.self),
+            bookSource.searchUrl,
+            String(decoding: ruleSearchJson, as: UTF8.self),
+            String(decoding: ruleBookInfoJson, as: UTF8.self),
+            String(decoding: ruleTocJson, as: UTF8.self),
+            String(decoding: ruleContentJson, as: UTF8.self),
+            String(decoding: ruleReviewJson, as: UTF8.self)
+        ])
     }
     
     // 批量保存书源
     func saveAll(_ bookSources: [BookSource]) throws {
-        for bookSource in bookSources {
-            try save(bookSource)
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
+            for source in bookSources { try save(source, in: db) }
         }
     }
     

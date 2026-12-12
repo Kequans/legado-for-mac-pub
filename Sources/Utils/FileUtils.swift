@@ -19,8 +19,7 @@ enum FileUtils {
     
     /// 获取书籍缓存目录
     static func getBooksDirectory() -> URL? {
-        guard let appSupport = getAppSupportDirectory() else { return nil }
-        let booksDir = appSupport.appendingPathComponent("Books", isDirectory: true)
+        guard let booksDir = try? DatabaseManager.shared.booksDirectory() else { return nil }
         try? fm.createDirectory(at: booksDir, withIntermediateDirectories: true)
         return booksDir
     }

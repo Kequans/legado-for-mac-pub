@@ -16,20 +16,14 @@ class RuleAnalyzer {
         let mode: RuleMode
     }
     
+    private static let jsPattern = try! NSRegularExpression(
+        pattern: #"<js>([\s\S]*?)<\/js>|@js:([\s\S]*?)(?=<js>|@js:|$)"#, options: [.caseInsensitive])
+
     /// 将规则字符串拆分为多个片段
-    /// - Parameter ruleStr: 规则字符串
-    /// - Returns: 规则片段数组
     static func splitRule(_ ruleStr: String) -> [RuleSegment] {
         var segments: [RuleSegment] = []
-        // 正则匹配 <js>...</js> 或 @js:...
-        let jsPattern = #"<js>([\s\S]*?)<\/js>|@js:([\s\S]*?)(?=<js>|@js:|$)"#
-        guard let regex = try? NSRegularExpression(pattern: jsPattern, options: [.caseInsensitive]) else {
-            // 如果正则创建失败，返回整个规则作为默认模式
-            return [RuleSegment(content: ruleStr, mode: inferMode(ruleStr))]
-        }
-        
         let nsString = ruleStr as NSString
-        let matches = regex.matches(in: ruleStr, options: [], range: NSRange(location: 0, length: nsString.length))
+        let matches = jsPattern.matches(in: ruleStr, options: [], range: NSRange(location: 0, length: nsString.length))
         
         var lastEnd = 0
         

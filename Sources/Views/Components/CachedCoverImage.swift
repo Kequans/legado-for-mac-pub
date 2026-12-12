@@ -88,11 +88,10 @@ struct CachedCoverImage: View {
 
             // 封面下载完成后再异步落库，避免阻塞封面网格的主线程。
             if currentBook.localCoverPath != localPath {
-                var updatedBook = currentBook
-                updatedBook.localCoverPath = localPath
-                book.wrappedValue = updatedBook
+                guard book.wrappedValue.bookUrl == currentBook.bookUrl else { return }
+                book.wrappedValue.localCoverPath = localPath
                 Task.detached(priority: .utility) {
-                    try? BookDAO().save(updatedBook)
+                    try? BookDAO().updateCover(bookUrl: currentBook.bookUrl, coverUrl: coverUrl, path: localPath)
                 }
             }
         } catch {

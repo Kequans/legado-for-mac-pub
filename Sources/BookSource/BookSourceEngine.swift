@@ -11,7 +11,7 @@ class BookSourceEngine {
 
     private func request(_ raw: String, baseURL: String, source: BookSource, keyword: String? = nil) throws -> SourceRequest {
         try SourceRequest.parse(raw, baseURL: baseURL, headers: parseHeaders(source.header) ?? [:],
-                                keyword: keyword, jsLib: source.jsLib)
+                                keyword: keyword, jsLib: source.jsLib, allowStaticSearch: keyword != nil)
     }
     
     private static func jsObject<T: Encodable>(_ value: T) -> [String: Any] {
@@ -22,7 +22,7 @@ class BookSourceEngine {
 
     // 搜索书籍
     func search(keyword: String, bookSource: BookSource) async throws -> [SearchBook] {
-        return try await JavaScriptEngine.withScope(seed: nil, bindings: ["source": ["bookSourceUrl": bookSource.bookSourceUrl, "bookSourceName": bookSource.bookSourceName]], network: network, headers: parseHeaders(bookSource.header) ?? [:]) {
+        return try await JavaScriptEngine.withScope(seed: nil, bindings: ["key": keyword, "page": 1, "source": ["bookSourceUrl": bookSource.bookSourceUrl, "bookSourceName": bookSource.bookSourceName]], network: network, headers: parseHeaders(bookSource.header) ?? [:]) {
             var value = try await self.searchImpl(keyword: keyword, bookSource: bookSource)
             for index in value.indices where value[index].variable == nil { value[index].variable = JavaScriptEngine.shared.savedVariables }
             return value
@@ -30,11 +30,61 @@ class BookSourceEngine {
     }
 
     private func searchImpl(keyword: String, bookSource: BookSource) async throws -> [SearchBook] {
-        guard let searchURL = bookSource.searchUrl else { throw BookSourceError.noSearchUrl }
-        let response = try await network.fetch(request(searchURL, baseURL: bookSource.bookSourceUrl, source: bookSource, keyword: keyword))
+        guard let searchURL = bookSource.searchUrl, !searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw BookSourceError.noSearchUrl
+        }
+        let searchRequest: SourceRequest
+        do {
+            searchRequest = try request(searchURL, baseURL: bookSource.bookSourceUrl, source: bookSource, keyword: keyword)
+        } catch let error as JavaScriptError {
+            throw BookSourceError.searchScript("搜索地址", error)
+        }
+        let response = try await network.fetch(searchRequest)
         try Task.checkCancellation()
-        return try parseSearchResult(html: response.text, rule: bookSource.ruleSearch,
-            baseUrl: response.url.absoluteString, bookSource: bookSource, keyword: keyword)
+        var books: [SearchBook]
+        do {
+            books = try parseSearchResult(html: response.text, rule: bookSource.ruleSearch,
+                baseUrl: response.url.absoluteString, bookSource: bookSource, keyword: keyword)
+        } catch let error as JavaScriptError {
+            throw BookSourceError.searchScript("书目提取", error)
+        }
+        try Task.checkCancellation()
+        var seen = Set<String>()
+        books = books.filter { !$0.name.isEmpty && !$0.bookUrl.isEmpty && seen.insert($0.bookUrl).inserted }
+        if searchRequest.usesStaticWebViewResponse {
+            guard !books.isEmpty else { throw SourceRequestError.staticSearchMiss }
+            for index in books.indices { books[index].fromStaticResponse = true }
+        }
+        return books
+    }
+
+    /// 在线搜索和换源共用并发上限。只在同一源内去重，保留跨源同名候选。
+    func searchAll(keyword: String, sources: [BookSource],
+                   onResult: @MainActor (BookSource, Result<[SearchBook], Error>) -> Void) async {
+        await withTaskGroup(of: (Int, Result<[SearchBook], Error>).self) { group in
+            var next = 0
+            var active = 0
+            while !Task.isCancelled {
+                while next < sources.count && active < 6 {
+                    let index = next
+                    next += 1
+                    active += 1
+                    group.addTask {
+                        do {
+                            try Task.checkCancellation()
+                            let books = try await self.search(keyword: keyword, bookSource: sources[index])
+                            return (index, .success(books))
+                        } catch {
+                            return (index, .failure(error))
+                        }
+                    }
+                }
+                guard let (index, result) = await group.next(), !Task.isCancelled else { break }
+                active -= 1
+                await onResult(sources[index], result)
+            }
+            group.cancelAll()
+        }
     }
 
     /// 将搜索结果中的可靠字段补回详情解析结果，避免书源详情页规则失效时保存空书籍。
@@ -138,7 +188,8 @@ class BookSourceEngine {
     }
 
     private func getChapterListImpl(book: Book, bookSource: BookSource) async throws -> [BookChapter] {
-        guard let tocRule = bookSource.ruleToc else { throw BookSourceError.noRule }
+        guard var tocRule = bookSource.ruleToc else { throw BookSourceError.noRule }
+        let reverse = stripListDirection(&tocRule.chapterList)
         let first = try request(book.tocUrl.isEmpty ? book.bookUrl : book.tocUrl, baseURL: book.bookUrl, source: bookSource)
         let fetched = try await SourcePagination.collect(first: first, fetch: network.fetch) { response in
             let chapters = try self.parseChapterList(html: response.text, bookUrl: book.bookUrl,
@@ -148,29 +199,36 @@ class BookSourceEngine {
         }
         var seen = Set<String>()
         var chapters = fetched.filter { seen.insert($0.url).inserted }
+        if reverse { chapters.reverse() }
         for index in chapters.indices { chapters[index].index = index }
         return chapters
     }
 
     // 获取章节内容
-    func getChapterContent(chapter: BookChapter, bookSource: BookSource) async throws -> String {
+    func getChapterContent(chapter: BookChapter, bookSource: BookSource, nextChapterURL: String? = nil) async throws -> String {
         return try await JavaScriptEngine.withScope(seed: chapter.variable, bindings: ["source": ["bookSourceUrl": bookSource.bookSourceUrl], "chapter": Self.jsObject(chapter)], network: network, headers: parseHeaders(bookSource.header) ?? [:]) {
-            return try await self.getChapterContentImpl(chapter: chapter, bookSource: bookSource)
+            return try await self.getChapterContentImpl(chapter: chapter, bookSource: bookSource, nextChapterURL: nextChapterURL)
         }
     }
 
-    private func getChapterContentImpl(chapter: BookChapter, bookSource: BookSource) async throws -> String {
+    private func getChapterContentImpl(chapter: BookChapter, bookSource: BookSource, nextChapterURL: String?) async throws -> String {
         guard let contentRule = bookSource.ruleContent else { throw BookSourceError.noRule }
         if contentRule.webJs?.isEmpty == false || contentRule.sourceRegex?.isEmpty == false {
             throw SourceRequestError.unsupported("正文 WebView/资源嗅探")
         }
         let first = try request(chapter.url, baseURL: chapter.bookUrl, source: bookSource)
-        let pages = try await SourcePagination.collect(first: first, fetch: network.fetch) { response in
+        // 只比较静态请求，不能为判断边界提前执行下一章的 JS 或改变本章变量。
+        let boundary = nextChapterURL.flatMap {
+            try? SourceRequest.parse($0, baseURL: chapter.bookUrl, allowScripts: false)
+        }
+        let pages = try await SourcePagination.collect(first: first, stopBefore: boundary, fetch: network.fetch) { response in
             let content = try self.parseContent(html: response.text, rule: contentRule,
                 baseURL: response.url.absoluteString, jsLib: bookSource.jsLib)
+            guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BookSourceError.parseError }
             let next = try self.nextRequests(response: response, rule: contentRule.nextContentUrl, source: bookSource)
             return ([content], next)
         }
+        guard !pages.isEmpty else { throw BookSourceError.parseError }
         return pages.joined(separator: "\n")
     }
 
@@ -197,12 +255,25 @@ class BookSourceEngine {
 
     // MARK: - 解析方法
     
-    // 解析搜索结果
+    // 方向标记属于整份列表，不属于 CSS、JSONPath 或某一个分页。
+    private func stripListDirection(_ raw: inout String?) -> Bool {
+        guard var rule = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        let reverse = rule.hasPrefix("-")
+        if reverse { rule.removeFirst() }
+        if rule.hasPrefix("+") { rule.removeFirst() }
+        raw = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        return reverse
+    }
+
     private func parseSearchResult(html: String, rule: SearchRule?, baseUrl: String, bookSource: BookSource, keyword: String) throws -> [SearchBook] {
-        guard let rule = rule else {
-            throw BookSourceError.noRule
-        }
-        
+        guard var rule else { throw BookSourceError.noRule }
+        let reverse = stripListDirection(&rule.bookList)
+        var books = try parseSearchRows(html: html, rule: rule, baseUrl: baseUrl, bookSource: bookSource, keyword: keyword)
+        if reverse { books.reverse() }
+        return books
+    }
+
+    private func parseSearchRows(html: String, rule: SearchRule, baseUrl: String, bookSource: BookSource, keyword: String) throws -> [SearchBook] {
         var books: [SearchBook] = []
         
         // 获取书籍列表 - 支持JS规则
@@ -231,75 +302,40 @@ class BookSourceEngine {
             return try parseSearchResultWithJSON(json: html, rule: rule, baseUrl: baseUrl, bookSource: bookSource)
         }
         
-        // 使用CSS选择器解析
-        print("  📝 开始解析HTML，bookList规则: \(bookListRule)")
-
         let elements = try LegadoRuleParser.selectElements(html: html, rule: bookListRule, baseURL: baseUrl)
-
+        var firstFailure: Error?
         for element in elements {
-            var book = SearchBook()
-            
+            try Task.checkCancellation()
+            func read(_ field: String?) throws -> String {
+                guard let field, !field.isEmpty else { return "" }
+                return try parseRuleValue(element: element, rule: field, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
+            }
             do {
-                // 解析书名
-                if let nameRule = rule.name {
-                    book.name = try parseRuleValue(element: element, rule: nameRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
+                var book = SearchBook()
+                book.name = try read(rule.name)
+                guard !book.name.isEmpty else { continue }
+                book.author = (try? read(rule.author)) ?? ""
+                let link = try read(rule.bookUrl)
+                guard !link.isEmpty else { continue }
+                book.bookUrl = resolveUrl(link, baseUrl: baseUrl)
+                // 封面等附加字段出错不丢弃有效书目，也不为每行预先请求详情页。
+                if let cover = rule.coverUrl,
+                   !(cover.contains("java.ajax(") && bookSource.ruleBookInfo?.coverUrl?.isEmpty == false) {
+                    book.coverUrl = resolveUrl((try? read(cover)) ?? "", baseUrl: baseUrl)
                 }
-                
-                // 解析作者
-                if let authorRule = rule.author {
-                    book.author = try parseRuleValue(element: element, rule: authorRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                }
-                
-                // 解析书籍URL
-                if let bookUrlRule = rule.bookUrl {
-                    var bookUrl = try parseRuleValue(element: element, rule: bookUrlRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                    if !bookUrl.starts(with: "http") {
-                        bookUrl = resolveUrl(bookUrl, baseUrl: baseUrl)
-                    }
-                    book.bookUrl = bookUrl
-                }
-                
-                // 解析封面
-                if let coverRule = rule.coverUrl {
-                    var coverUrl = try parseRuleValue(element: element, rule: coverRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                    if !coverUrl.starts(with: "http") && !coverUrl.isEmpty {
-                        coverUrl = resolveUrl(coverUrl, baseUrl: baseUrl)
-                    }
-                    book.coverUrl = coverUrl
-                }
-                
-                // 解析简介
-                if let introRule = rule.intro, !introRule.isEmpty {
-                    book.intro = try parseRuleValue(element: element, rule: introRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                }
-                
-                // 解析分类
-                if let kindRule = rule.kind {
-                    book.kind = try parseRuleValue(element: element, rule: kindRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                }
-                
-                // 解析最新章节
-                if let lastChapterRule = rule.lastChapter {
-                    book.latestChapterTitle = try parseRuleValue(element: element, rule: lastChapterRule, html: html, baseUrl: baseUrl, jsLib: bookSource.jsLib)
-                }
-                
-                // 保存书源信息
+                if let intro = rule.intro { book.intro = try? read(intro) }
+                if let kind = rule.kind { book.kind = try? read(kind) }
+                if let last = rule.lastChapter { book.latestChapterTitle = try? read(last) }
                 book.bookSourceUrl = bookSource.bookSourceUrl
                 book.bookSourceName = bookSource.bookSourceName
-                
-                // 只添加有效的书籍（至少有书名和URL）
-                if !book.name.isEmpty && !book.bookUrl.isEmpty {
-                    book.variable = JavaScriptEngine.shared.savedVariables
-                    books.append(book)
-                }
+                book.variable = JavaScriptEngine.shared.savedVariables
+                books.append(book)
             } catch {
-                print("⚠️ 解析单个书籍元素失败: \(error)")
-                print("   元素HTML: \(String((try? element.outerHtml())?.prefix(200) ?? ""))")
-                // 继续解析下一个元素
-                continue
+                try Task.checkCancellation()
+                if firstFailure == nil { firstFailure = error }
             }
         }
-        
+        if books.isEmpty, let firstFailure { throw firstFailure }
         return books
     }
 
@@ -348,6 +384,8 @@ class BookSourceEngine {
         do {
             return try LegadoRuleParser.value(in: element, rule: rule, baseURL: baseUrl, jsLib: jsLib)
         } catch {
+            // 脚本可能已发出请求，不能在旧版 CSS 解析器中再执行一次。
+            if error is JavaScriptError || error is CancellationError { throw error }
             return try legacyParseRuleValue(element: element, rule: rule, html: html, baseUrl: baseUrl)
         }
     }
@@ -370,12 +408,10 @@ class BookSourceEngine {
                 
             case .json:
                 // JSON 规则由 LegadoRuleParser 优先处理；仅在旧 fallback 中保留原值。
-                print("⚠️ JSON规则进入旧 fallback: \(cleanRule)")
                 return ""
                 
             case .xpath:
                 // XPath 规则由 LegacyRuleEvaluator 优先处理；仅在旧 fallback 中保留原值。
-                print("⚠️ XPath规则进入旧 fallback: \(cleanRule)")
                 return ""
                 
             case .regex:
@@ -500,14 +536,7 @@ class BookSourceEngine {
                                     } else if attr == "html" {
                                         result = try selected.html()
                                     } else {
-                                        // 获取属性值 - 优先使用abs:前缀获取绝对URL
-                                        if attr == "href" || attr == "src" {
-                                            // 先尝试获取原始属性值（相对路径）
-                                            result = try selected.attr(attr)
-                                            print("🔍 [parseRuleValue] 获取\(attr)属性: \(result)")
-                                        } else {
-                                            result = try selected.attr(attr)
-                                        }
+                                        result = try selected.attr(attr)
                                     }
                                 } else {
                                     result = ""
@@ -554,110 +583,40 @@ class BookSourceEngine {
     
     // 使用JSON解析搜索结果
     private func parseSearchResultWithJSON(json: String, rule: SearchRule, baseUrl: String, bookSource: BookSource) throws -> [SearchBook] {
-        print("📦 使用JSON解析")
-        
-        guard json.data(using: .utf8) != nil else {
-            throw BookSourceError.parseError
-        }
-        
+        guard let list = rule.bookList else { throw BookSourceError.noRule }
+        let rows = try LegadoRuleParser.jsonObjects(from: json, rule: list)
         var books: [SearchBook] = []
-        
-        // 获取书籍数组
-        guard let bookListRule = rule.bookList else {
-            throw BookSourceError.noRule
+        var firstFailure: Error?
+        for row in rows {
+            try Task.checkCancellation()
+            func read(_ field: String?) throws -> String {
+                try LegadoRuleParser.jsonField(from: row, rule: field ?? "", baseURL: baseUrl, jsLib: bookSource.jsLib)
+            }
+            do {
+                var book = SearchBook()
+                book.name = try read(rule.name)
+                guard !book.name.isEmpty else { continue }
+                book.author = (try? read(rule.author)) ?? ""
+                book.kind = try? read(rule.kind)
+                book.intro = try? read(rule.intro)
+                book.latestChapterTitle = try? read(rule.lastChapter)
+                book.wordCount = try? read(rule.wordCount)
+                book.coverUrl = resolveUrl((try? read(rule.coverUrl)) ?? "", baseUrl: baseUrl)
+                let url = try LegadoRuleParser.jsonField(from: row, rule: rule.bookUrl ?? "", baseURL: baseUrl,
+                    jsLib: bookSource.jsLib, bindings: ["book": ["name": book.name, "author": book.author, "kind": book.kind ?? ""]])
+                guard !url.isEmpty else { continue }
+                book.bookUrl = resolveUrl(url, baseUrl: baseUrl)
+                book.bookSourceUrl = bookSource.bookSourceUrl
+                book.bookSourceName = bookSource.bookSourceName
+                book.variable = JavaScriptEngine.shared.savedVariables
+                books.append(book)
+            } catch {
+                try Task.checkCancellation()
+                if firstFailure == nil { firstFailure = error }
+            }
         }
-        
-        // bookList 规则可能是 "data.list"、"$.data.list" 或带数组切片。
-        guard let bookArray = try? LegadoRuleParser.jsonObjects(from: json, rule: bookListRule),
-              !bookArray.isEmpty else {
-            print("❌ 无法从JSON中获取书籍数组: \(bookListRule)")
-            return books
-        }
-        
-        print("✅ 找到 \(bookArray.count) 本书")
-        
-        // 解析每本书
-        for bookData in bookArray {
-            var book = SearchBook()
-            
-            // 解析书名
-            if let nameRule = rule.name {
-                book.name = extractJSONValue(from: bookData, rule: nameRule)
-            }
-            
-            // 解析作者
-            if let authorRule = rule.author {
-                book.author = extractJSONValue(from: bookData, rule: authorRule)
-            }
-            
-            // 解析书籍URL
-            if let bookUrlRule = rule.bookUrl {
-                var bookUrl = bookUrlRule
-                // 先处理模板变量 {{$.bookid}}
-                bookUrl = replaceTemplates(in: bookUrl, with: bookData)
-                // 如果没有模板，尝试作为字段名提取
-                if bookUrl == bookUrlRule && !bookUrl.contains("{{") {
-                    bookUrl = extractJSONValue(from: bookData, rule: bookUrlRule)
-                }
-                // 处理相对URL
-                bookUrl = resolveUrl(bookUrl, baseUrl: baseUrl)
-                book.bookUrl = bookUrl
-            }
-            
-            // 解析封面
-            if let coverRule = rule.coverUrl {
-                var coverUrl = extractJSONValue(from: bookData, rule: coverRule)
-                coverUrl = resolveUrl(coverUrl, baseUrl: baseUrl)
-                book.coverUrl = coverUrl
-            }
-            
-            // 解析简介
-            if let introRule = rule.intro {
-                book.intro = extractJSONValue(from: bookData, rule: introRule)
-            }
-            
-            // 解析分类
-            if let kindRule = rule.kind {
-                var kind = kindRule
-                // 处理模板: {{$.category}},{{$.status}}
-                kind = replaceTemplates(in: kind, with: bookData)
-                book.kind = kind
-            }
-            
-            // 解析最新章节
-            if let lastChapterRule = rule.lastChapter {
-                book.latestChapterTitle = extractJSONValue(from: bookData, rule: lastChapterRule)
-            }
-            
-            // 解析字数
-            if let wordCountRule = rule.wordCount {
-                book.wordCount = extractJSONValue(from: bookData, rule: wordCountRule)
-            }
-            
-            // 保存书源URL
-            book.bookSourceUrl = bookSource.bookSourceUrl
-            book.bookSourceName = bookSource.bookSourceName
-            
-            book.variable = JavaScriptEngine.shared.savedVariables
-            books.append(book)
-        }
-        
+        if books.isEmpty, let firstFailure { throw firstFailure }
         return books
-    }
-    
-    // 从JSON对象中提取值
-    private func extractJSONValue(from jsonObject: [String: Any], rule: String) -> String {
-        if rule.contains("{{") {
-            return replaceTemplates(in: rule, with: jsonObject)
-        }
-        return (try? LegadoRuleParser.jsonValue(from: jsonObject, rule: rule)) ?? ""
-    }
-    
-    // 替换 Android Legado 常见模板：{{$.field}}、{{field}} 和 {$._id}。
-    private func replaceTemplates(in text: String, with jsonObject: [String: Any]) -> String {
-        guard text.contains("{{"), let data = try? JSONSerialization.data(withJSONObject: jsonObject),
-              let json = String(data: data, encoding: .utf8) else { return text }
-        return (try? LegadoRuleParser.value(html: json, rule: text)) ?? ""
     }
 
     // 使用JavaScript解析搜索结果
@@ -665,9 +624,7 @@ class BookSourceEngine {
         guard let bookListRule = rule.bookList else {
             throw BookSourceError.noRule
         }
-        
-        print("🔍 使用JS解析bookList规则: \(bookListRule.prefix(100))")
-        
+
         var books: [SearchBook] = []
         
         // 执行bookList JS规则获取书籍列表
@@ -677,11 +634,6 @@ class BookSourceEngine {
             // 使用RuleAnalyzer提取所有片段
             let segments = RuleAnalyzer.splitRule(bookListRule)
             
-            print("🔍 规则分段数量: \(segments.count)")
-            for (index, segment) in segments.enumerated() {
-                print("  片段\(index): 模式=\(segment.mode), 内容前50字符=\(segment.content.prefix(50))")
-            }
-            
             // 先处理非JS片段（如JSONPath）
             var currentResult: Any = html
             
@@ -690,7 +642,6 @@ class BookSourceEngine {
                     // 处理JSONPath规则
                     let jsonPathRule = segment.content.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !jsonPathRule.isEmpty && jsonPathRule.hasPrefix("$") {
-                        print("🔍 执行JSONPath规则: \(jsonPathRule)")
                         
                         // 确保输入是JSON字符串
                         if let jsonString = currentResult as? String {
@@ -721,7 +672,6 @@ class BookSourceEngine {
                                                     let countStr = slicePart.dropFirst()
                                                     if let count = Int(countStr) {
                                                         extracted = Array(array.prefix(count))
-                                                        print("✅ JSONPath切片成功，提取前\(count)个元素")
                                                     } else {
                                                         extracted = array
                                                     }
@@ -739,10 +689,6 @@ class BookSourceEngine {
                                 }
                                 
                                 currentResult = extracted
-                                print("✅ JSONPath提取成功，结果类型: \(type(of: extracted))")
-                                if let array = extracted as? [[String: Any]] {
-                                    print("✅ 提取到数组，包含 \(array.count) 个元素")
-                                }
                             }
                         }
                     }
@@ -755,7 +701,6 @@ class BookSourceEngine {
             }
             
             let cleanRule = jsSegment.content
-            print("🔍 清理后的规则: \(cleanRule.prefix(200))...")
             
             // 将处理后的result传给JS
             let bookListResult = try jsEngine.evaluate(
@@ -763,131 +708,56 @@ class BookSourceEngine {
                 variables: ["result": currentResult, "baseUrl": baseUrl, "html": html, "page": 1, "key": keyword],
                 jsLib: bookSource.jsLib
             )
-            
-            print("✅ JS执行成功，结果类型: 数组=\(bookListResult.isArray), 对象=\(bookListResult.isObject), 字符串=\(bookListResult.isString)")
-            
+
             // 处理返回值
             var actualResult = bookListResult
             
             // 如果返回的是字符串（可能是JSON字符串），尝试解析
             if bookListResult.isString, let jsonString = bookListResult.toString() {
-                print("🔍 返回的是字符串，长度: \(jsonString.count)")
-                print("🔍 字符串内容前100字符: \(jsonString.prefix(100))")
                 
                 // 尝试解析JSON字符串
                 if let jsonData = jsonString.data(using: .utf8),
                    let jsonObject = try? JSONSerialization.jsonObject(with: jsonData) {
                     // 将解析后的对象重新注入JSContext
-                    let tempContext = JSContext()!
                     if let jsonArray = jsonObject as? [[String: Any]] {
-                        print("✅ 成功解析为数组，包含 \(jsonArray.count) 个元素")
-                        actualResult = JSValue(object: jsonArray, in: tempContext)
-                    } else {
-                        print("⚠️ JSON解析结果不是数组: \(type(of: jsonObject))")
+                        actualResult = jsEngine.makeArray(jsonArray)
                     }
                 }
             }
             
             // 检查返回类型
             if actualResult.isArray {
-                // 如果是数组，遍历每个元素
-                let length = actualResult.forProperty("length").toInt32()
-                print("📚 找到 \(length) 个结果")
-                
-                for i in 0..<length {
-                    guard let bookItem = actualResult.atIndex(Int(i)) else { continue }
-                    
-                    var book = SearchBook()
-                    
-                    // 解析书名
-                    if let nameRule = rule.name {
-                        do {
-                            book.name = try parseJSField(bookItem, rule: nameRule, baseUrl: baseUrl, bookSource: bookSource)
-                            print("✅ 解析书名: \(book.name)")
-                        } catch {
-                            print("❌ 解析书名失败: \(error)")
-                        }
+                var firstFailure: Error?
+                let length = Int(actualResult.forProperty("length").toInt32())
+                for index in 0..<length {
+                    try Task.checkCancellation()
+                    guard let item = actualResult.atIndex(index) else { continue }
+                    func read(_ field: String) throws -> String {
+                        try parseJSField(item, rule: field, baseUrl: baseUrl, bookSource: bookSource)
                     }
-                    
-                    // 解析作者
-                    if let authorRule = rule.author {
-                        do {
-                            book.author = try parseJSField(bookItem, rule: authorRule, baseUrl: baseUrl, bookSource: bookSource)
-                            print("✅ 解析作者: \(book.author)")
-                        } catch {
-                            print("❌ 解析作者失败: \(error)")
-                        }
-                    }
-                    
-                    // 解析书籍URL
-                    if let bookUrlRule = rule.bookUrl {
-                        do {
-                            var bookUrl = try parseJSField(bookItem, rule: bookUrlRule, baseUrl: baseUrl, bookSource: bookSource)
-                            if !bookUrl.starts(with: "http") && !bookUrl.isEmpty {
-                                bookUrl = resolveUrl(bookUrl, baseUrl: baseUrl)
-                            }
-                            book.bookUrl = bookUrl
-                            print("✅ 解析URL: \(bookUrl.prefix(50))...")
-                        } catch {
-                            print("❌ 解析URL失败: \(error)")
-                        }
-                    }
-                    
-                    // 解析封面
-                    if let coverRule = rule.coverUrl {
-                        do {
-                            var coverUrl = try parseJSField(bookItem, rule: coverRule, baseUrl: baseUrl, bookSource: bookSource)
-                            if !coverUrl.starts(with: "http") && !coverUrl.isEmpty {
-                                coverUrl = resolveUrl(coverUrl, baseUrl: baseUrl)
-                            }
-                            book.coverUrl = coverUrl
-                            print("✅ 解析封面: \(coverUrl.prefix(50))...")
-                        } catch {
-                            print("❌ 解析封面失败: \(error)")
-                        }
-                    }
-                    
-                    // 解析简介
-                    if let introRule = rule.intro {
-                        do {
-                            book.intro = try parseJSField(bookItem, rule: introRule, baseUrl: baseUrl, bookSource: bookSource)
-                            print("✅ 解析简介: \(book.intro?.prefix(30) ?? "无")...")
-                        } catch {
-                            print("❌ 解析简介失败: \(error)")
-                        }
-                    }
-                    
-                    // 解析分类
-                    if let kindRule = rule.kind {
-                        do {
-                            book.kind = try parseJSField(bookItem, rule: kindRule, baseUrl: baseUrl, bookSource: bookSource)
-                            print("✅ 解析分类: \(book.kind ?? "无")")
-                        } catch {
-                            print("❌ 解析分类失败: \(error)")
-                        }
-                    }
-                    
-                    // 解析最新章节
-                    if let lastChapterRule = rule.lastChapter {
-                        do {
-                            book.latestChapterTitle = try parseJSField(bookItem, rule: lastChapterRule, baseUrl: baseUrl, bookSource: bookSource)
-                            print("✅ 解析最新章节: \(book.latestChapterTitle ?? "无")")
-                        } catch {
-                            print("❌ 解析最新章节失败: \(error)")
-                        }
-                    }
-
-                    book.bookSourceUrl = bookSource.bookSourceUrl
-                    book.bookSourceName = bookSource.bookSourceName
-                    
-                    if !book.name.isEmpty && !book.bookUrl.isEmpty {
+                    do {
+                        var book = SearchBook()
+                        book.name = try rule.name.map(read) ?? ""
+                        book.author = (try? rule.author.map(read)) ?? ""
+                        let link = try rule.bookUrl.map(read) ?? ""
+                        guard !book.name.isEmpty && !link.isEmpty else { continue }
+                        book.bookUrl = resolveUrl(link, baseUrl: baseUrl)
+                        if let cover = rule.coverUrl { book.coverUrl = resolveUrl((try? read(cover)) ?? "", baseUrl: baseUrl) }
+                        book.intro = try? rule.intro.map(read)
+                        book.kind = try? rule.kind.map(read)
+                        book.latestChapterTitle = try? rule.lastChapter.map(read)
+                        book.bookSourceUrl = bookSource.bookSourceUrl
+                        book.bookSourceName = bookSource.bookSourceName
                         book.variable = JavaScriptEngine.shared.savedVariables
                         books.append(book)
+                    } catch {
+                        try Task.checkCancellation()
+                        if firstFailure == nil { firstFailure = error }
                     }
                 }
+                if books.isEmpty, let firstFailure { throw firstFailure }
             } else {
                 // 如果不是数组，可能是CSS选择器结果，尝试用原HTML解析
-                print("⚠️ bookList返回的不是数组，尝试CSS解析")
                 let doc = try SwiftSoup.parse(html)
                 if let elements = try? doc.select(bookListRule) {
                     for element in elements {
@@ -943,9 +813,6 @@ class BookSourceEngine {
                     }
                 }
             }
-        } catch {
-            print("❌ JS解析失败: \(error)")
-            throw error
         }
         
         return books
@@ -965,11 +832,7 @@ class BookSourceEngine {
             let matchPattern = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
             // 第3部分：替换内容（JS代码）
             let replacement = parts[2...].joined(separator: "##").trimmingCharacters(in: .whitespacesAndNewlines)
-            
-            print("🔍 处理##规则 - 主规则: \(currentRule.prefix(50))...")
-            print("🔍 处理##规则 - 正则: \(matchPattern.prefix(50))...")
-            print("🔍 处理##规则 - 替换: \(replacement.prefix(100))...")
-            
+
             // 执行主规则获取原始值
             result = try parseJSFieldSegments(jsValue, rule: currentRule, baseUrl: baseUrl, bookSource: bookSource)
             
@@ -982,7 +845,6 @@ class BookSourceEngine {
                     range: NSRange(location: 0, length: nsResult.length),
                     withTemplate: ""
                 )
-                print("✅ 正则过滤后: \(result.prefix(50))...")
             }
             
             // 执行JS替换
@@ -999,62 +861,17 @@ class BookSourceEngine {
     
     // 解析JS字段片段（链式执行）
     private func parseJSFieldSegments(_ element: Any, rule: String, baseUrl: String, bookSource: BookSource) throws -> String {
-        // 先处理模板语法 {{$.field}}
-        var processedRule = rule
-        
-        // 提取所有 {{...}} 模板并替换
-        let templatePattern = #"\{\{([^}]+)\}\}"#
-        if let regex = try? NSRegularExpression(pattern: templatePattern, options: []) {
-            var result = processedRule
-            var offset = 0
-            
-            let nsRule = processedRule as NSString
-            let matches = regex.matches(in: processedRule, options: [], range: NSRange(location: 0, length: nsRule.length))
-            
-            for match in matches {
-                if match.numberOfRanges >= 2 {
-                    let originalRange = match.range(at: 0)
-                    let templateContent = nsRule.substring(with: match.range(at: 1))
-                    print("🔧 处理模板: {{\(templateContent)}}")
-                    
-                    // 简单实现：$.field → 访问 JSON 字段
-                    var fieldValue = ""
-                    if templateContent.hasPrefix("$.") {
-                        let fieldName = String(templateContent.dropFirst(2))
-                        if let jsVal = element as? JSValue, let prop = jsVal.forProperty(fieldName) {
-                            fieldValue = prop.toString()
-                        }
-                    } else if templateContent.hasPrefix("$..") {
-                        // $..text 表示递归查找所有 text 字段
-                        let fieldName = String(templateContent.dropFirst(3))
-                        if let jsVal = element as? JSValue, let prop = jsVal.forProperty(fieldName) {
-                            fieldValue = prop.toString()
-                        }
-                    } else if templateContent == "source.bookSourceUrl" || templateContent.contains("source.") {
-                        // 特殊处理 source 变量
-                        fieldValue = baseUrl
-                    }
-                    
-                    // 替换模板
-                    let adjustedRange = NSRange(location: originalRange.location + offset, length: originalRange.length)
-                    let nsResult = result as NSString
-                    result = nsResult.replacingCharacters(in: adjustedRange, with: fieldValue)
-                    offset += fieldValue.count - originalRange.length
-                }
-            }
-            processedRule = result
+        // JS 列表返回的对象也走同一套模板绑定，禁止在拆分规则前替换服务器返回的文本。
+        if rule.contains("{{"), let item = element as? JSValue, item.isObject,
+           let row = item.toDictionary() as? [String: Any] {
+            return try LegadoRuleParser.jsonField(from: row, rule: rule, baseURL: baseUrl, jsLib: bookSource.jsLib)
         }
-        
-        print("🔧 模板处理后: \(processedRule.prefix(100))...")
-        
-        // 使用RuleAnalyzer检查是否包含JS
-        let segments = RuleAnalyzer.splitRule(processedRule)
-        
+        let segments = RuleAnalyzer.splitRule(rule)
+
         // 链式执行所有片段
         var currentResult: Any = element
         
-        for (index, segment) in segments.enumerated() {
-            print("🔍 执行片段[\(index)]: mode=\(segment.mode), content=\(segment.content.prefix(50))...")
+        for segment in segments {
             
             if segment.mode == .js {
                 // 执行JS规则
@@ -1064,41 +881,26 @@ class BookSourceEngine {
                 if cleanRule.hasPrefix(".") {
                     // 将链式调用转换为完整表达式
                     cleanRule = "result\(cleanRule)"
-                    print("🔗 转换链式调用: result\(segment.content.prefix(30))...")
                 }
                 
-                // 将当前结果转换为 JSValue
-                let jsContext = JSContext()!
-                var jsResult: JSValue
-                
-                if let jsVal = currentResult as? JSValue {
-                    jsResult = jsVal
-                } else if let str = currentResult as? String {
-                    jsResult = JSValue(object: str, in: jsContext)
-                } else {
-                    jsResult = JSValue(object: currentResult, in: jsContext)
-                }
-                
+                // result 是当前行或上一段结果，不能用书目字段覆盖引擎注入的 java 对象。
                 currentResult = try JavaScriptEngine.shared.evaluate(
                     cleanRule,
-                    variables: ["result": jsResult, "baseUrl": baseUrl, "java": jsResult],
+                    variables: ["result": currentResult, "baseUrl": baseUrl],
                     jsLib: bookSource.jsLib
                 )
             } else if segment.mode == .default {
                 // CSS 选择器或 JSON 字段访问
                 let property = segment.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !property.isEmpty {
-                    if let jsVal = element as? JSValue, let prop = jsVal.forProperty(property) {
-                        currentResult = prop.toString() ?? ""
-                        print("✅ 访问字段 \(property): \(String(describing: currentResult).prefix(50))...")
-                    }
+                if !property.isEmpty, let jsVal = element as? JSValue, let prop = jsVal.forProperty(property) {
+                    currentResult = prop.isUndefined || prop.isNull ? "" : (prop.toString() ?? "")
                 }
             }
         }
         
         // 转换为字符串
         if let jsVal = currentResult as? JSValue {
-            return jsVal.toString()
+            return jsVal.isUndefined || jsVal.isNull ? "" : (jsVal.toString() ?? "")
         } else {
             return String(describing: currentResult)
         }
@@ -1215,7 +1017,6 @@ class BookSourceEngine {
 
     // 使用JSON解析书籍信息
     private func parseBookInfoWithJSON(json: String, bookUrl: String, rule: BookInfoRule, bookSource: BookSource) throws -> Book {
-        print("📦 使用JSON解析书籍信息")
         
         guard let data = json.data(using: .utf8) else {
             throw BookSourceError.parseError
@@ -1233,91 +1034,29 @@ class BookSourceEngine {
             }
         }
         
-        // 解析基本信息
-        let name = rule.name.map { extractJSONValue(from: bookData, rule: $0) } ?? ""
-        let author = rule.author.map { extractJSONValue(from: bookData, rule: $0) } ?? ""
-        
-        var book = Book(bookUrl: bookUrl, name: name, author: author)
+        func read(_ field: String?) throws -> String {
+            try LegadoRuleParser.jsonField(from: bookData, rule: field ?? "", baseURL: bookUrl, jsLib: bookSource.jsLib)
+        }
+        var book = Book(bookUrl: bookUrl, name: (try? read(rule.name)) ?? "", author: (try? read(rule.author)) ?? "")
         book.origin = bookSource.bookSourceUrl
         book.originName = bookSource.bookSourceName
-        
-        // 解析简介
-        if let introRule = rule.intro {
-            book.intro = extractJSONValue(from: bookData, rule: introRule)
-        }
-        
-        // 解析封面
-        if let coverRule = rule.coverUrl {
-            var coverUrl = extractJSONValue(from: bookData, rule: coverRule)
-            coverUrl = resolveUrl(coverUrl, baseUrl: bookUrl)
-            book.coverUrl = coverUrl
-        }
-        
-        // 解析分类 - 支持模板
-        if let kindRule = rule.kind {
-            var kind = kindRule
-            kind = replaceTemplates(in: kind, with: bookData)
-            book.kind = kind
-        }
-        
-        // 解析tocUrl - 可能包含JS
-        if let tocRule = rule.tocUrl {
-            if containsJavaScript(tocRule) {
-                // 例如: "$.bookid\n<js>\njava.put('bookid',result);\n\"/catalog?bookid=\"+result;\n</js>"
-                let segments = RuleAnalyzer.splitRule(tocRule)
-                var fieldValue = ""
-                var tocUrl = ""
-                
-                // 先提取字段值
-                for segment in segments {
-                    if segment.mode != .js && !segment.content.isEmpty {
-                        fieldValue = extractJSONValue(from: bookData, rule: segment.content)
-                        break
-                    }
-                }
-                
-                // 执行JS - 保存bookid并构造URL
-                for segment in segments {
-                    if segment.mode == .js {
-                        // 将bookid传递给JS环境
-                        let variables: [String: Any] = ["result": fieldValue]
-                        if let jsResult = try? JavaScriptEngine.shared.evaluate(segment.content, variables: variables) {
-                            tocUrl = jsResult.toString() ?? ""
-                        }
-                        break
-                    }
-                }
-                
-                book.tocUrl = resolveUrl(tocUrl, baseUrl: bookUrl)
-            } else {
-                // 检查是否包含模板变量
-                if tocRule.contains("{{") {
-                    // 使用模板替换
-                    let tocUrl = replaceTemplates(in: tocRule, with: bookData)
-                    book.tocUrl = resolveUrl(tocUrl, baseUrl: bookUrl)
-                } else {
-                    // 作为字段名提取
-                    let tocUrl = extractJSONValue(from: bookData, rule: tocRule)
-                    book.tocUrl = resolveUrl(tocUrl, baseUrl: bookUrl)
-                }
-            }
-        } else {
-            book.tocUrl = bookUrl
-        }
-        
-        print("✅ 书籍信息解析完成: \(name), tocUrl: \(book.tocUrl)")
+        book.intro = try? read(rule.intro)
+        book.coverUrl = resolveUrl((try? read(rule.coverUrl)) ?? "", baseUrl: bookUrl)
+        book.kind = try? read(rule.kind)
+        book.latestChapterTitle = try? read(rule.lastChapter)
+        book.wordCount = try? read(rule.wordCount)
+        let toc = try read(rule.tocUrl)
+        book.tocUrl = toc.isEmpty ? bookUrl : resolveUrl(toc, baseUrl: bookUrl)
         return book
     }
-    
+
     // 解析章节列表
     private func parseChapterList(html: String, bookUrl: String, baseURL: String, rule: TocRule?, jsLib: String? = nil) throws -> [BookChapter] {
         guard let rule = rule, let chapterListRule = rule.chapterList else {
             throw BookSourceError.noRule
         }
 
-        if RegexAllInOneParser.isAllInOneRule(chapterListRule) ||
-            (chapterListRule.hasPrefix("-") &&
-             RegexAllInOneParser.isAllInOneRule(String(chapterListRule.dropFirst()))) {
+        if RegexAllInOneParser.isAllInOneRule(chapterListRule) {
             return try parseChapterListWithAllInOne(html: html, bookUrl: bookUrl, baseURL: baseURL, rule: rule)
         }
 
@@ -1328,7 +1067,7 @@ class BookSourceEngine {
         // 检查是否是JSON响应
         if html.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") || html.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[") {
             // 使用JSON解析
-            return try parseChapterListWithJSON(json: html, bookUrl: bookUrl, baseURL: baseURL, rule: rule)
+            return try parseChapterListWithJSON(json: html, bookUrl: bookUrl, baseURL: baseURL, rule: rule, jsLib: jsLib)
         }
         
         let elements = try LegadoRuleParser.selectElements(html: html, rule: chapterListRule, baseURL: baseURL)
@@ -1337,44 +1076,18 @@ class BookSourceEngine {
         var index = 0
         
         for element in elements {
-            var title = ""
-            var url = ""
-            
-            // 解析章节名 - 支持JS规则和@text等特殊属性
-            if let nameRule = rule.chapterName {
-                if containsJavaScript(nameRule) {
-                    let elementHtml = try element.outerHtml()
-                    title = try JavaScriptEngine.shared.parseJSRule(nameRule, html: elementHtml, baseUrl: baseURL, jsLib: jsLib)
-                } else {
-                    // 使用parseRuleValue支持@text等特殊属性
-                    title = try parseRuleValue(element: element, rule: nameRule, html: html, baseUrl: baseURL, jsLib: jsLib)
+            try Task.checkCancellation()
+            func read(_ field: String) throws -> String {
+                let trimmed = field.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("@js:") || (trimmed.hasPrefix("<js>") && trimmed.hasSuffix("</js>")) {
+                    return try JavaScriptEngine.shared.parseJSRule(trimmed, html: element.outerHtml(), baseUrl: baseURL, jsLib: jsLib)
                 }
-            } else {
-                title = try element.text()
+                return try parseRuleValue(element: element, rule: field, html: html, baseUrl: baseURL, jsLib: jsLib)
             }
-            
-            // 解析章节URL - 支持JS规则和@href等属性
-            if let urlRule = rule.chapterUrl {
-                if containsJavaScript(urlRule) {
-                    let elementHtml = try element.outerHtml()
-                    url = try JavaScriptEngine.shared.parseJSRule(urlRule, html: elementHtml, baseUrl: baseURL, jsLib: jsLib)
-                } else {
-                    // 使用parseRuleValue支持@href等属性
-                    url = try parseRuleValue(element: element, rule: urlRule, html: html, baseUrl: baseURL, jsLib: jsLib)
-                    print("🔍 [parseRuleValue返回] url=\(url), rule=\(urlRule)")
-                }
-            } else {
-                url = try element.attr("href")
-                print("🔍 [直接获取href] url=\(url)")
-            }
-            
-            // 处理相对URL，使用resolveUrl确保正确拼接
-            if !url.isEmpty {
-                print("🔍 [章节URL解析] 原始: \(url), bookUrl: \(bookUrl)")
-                url = resolveUrl(url, baseUrl: baseURL)
-                print("🔍 [章节URL解析] 解析后: \(url)")
-            }
-            
+            let title = try rule.chapterName.map(read) ?? element.text()
+            let rawURL = try rule.chapterUrl.map(read) ?? element.attr("href")
+            let url = resolveUrl(rawURL, baseUrl: baseURL)
+
             if !title.isEmpty && !url.isEmpty {
                 var chapter = BookChapter(url: url, title: title, bookUrl: bookUrl, index: index)
                 if let vipRule = rule.isVip, !vipRule.isEmpty {
@@ -1408,9 +1121,7 @@ class BookSourceEngine {
         baseURL: String,
         rule: TocRule
     ) throws -> [BookChapter] {
-        guard let rawRule = rule.chapterList else { throw BookSourceError.noRule }
-        let reverse = rawRule.hasPrefix("-")
-        let listRule = reverse ? String(rawRule.dropFirst()) : rawRule
+        guard let listRule = rule.chapterList else { throw BookSourceError.noRule }
         let matches = try RegexAllInOneParser.parse(rule: listRule, content: html)
         func read(_ field: String?, from match: [String: String]) -> String {
             guard let field else { return "" }
@@ -1434,7 +1145,6 @@ class BookSourceEngine {
             guard !title.isEmpty, !url.isEmpty else { return nil }
             return BookChapter(url: url, title: title, bookUrl: bookUrl, index: 0)
         }
-        if reverse { chapters.reverse() }
         for index in chapters.indices { chapters[index].index = index }
         return chapters
     }
@@ -1506,147 +1216,36 @@ class BookSourceEngine {
     }
     
     // 使用JSON解析章节列表
-    private func parseChapterListWithJSON(json: String, bookUrl: String, baseURL: String, rule: TocRule) throws -> [BookChapter] {
-        print("📦 使用JSON解析章节列表")
-
-        // 从bookUrl中提取bookid并保存到JS缓存
-        // bookUrl格式可能是: http://69shuba.qingtian618.com/catalog?bookid=89023
-        if let urlComponents = URLComponents(string: bookUrl),
-           let queryItems = urlComponents.queryItems,
-           let bookidItem = queryItems.first(where: { $0.name == "bookid" }),
-           let bookid = bookidItem.value {
-            print("📦 从URL提取bookid并保存: \(bookid)")
-            // 保存到JS环境的缓存中
-            _ = try? JavaScriptEngine.shared.evaluate("java.put('bookid', '\(bookid)');", variables: [:])
+    private func parseChapterListWithJSON(json: String, bookUrl: String, baseURL: String, rule: TocRule,
+                                          jsLib: String?) throws -> [BookChapter] {
+        guard let list = rule.chapterList else { throw BookSourceError.noRule }
+        let rows = try LegadoRuleParser.jsonObjects(from: json, rule: list)
+        let components = URLComponents(string: SourceRequest.splitOptions(bookUrl).address)
+        // 旧书源可能依赖此变量。只传值，不拼接可执行的 JavaScript。
+        if let id = components?.queryItems?.first(where: { $0.name == "bookid" })?.value {
+            JavaScriptEngine.shared.putVariable("bookid", value: id)
         }
-
+        let fallbackID = components?.path.split(separator: "/").last.map(String.init)
         var chapters: [BookChapter] = []
-
-        // 获取章节数组
-        guard let chapterListRule = rule.chapterList else {
-            throw BookSourceError.noRule
-        }
-
-        print("📦 尝试获取章节数组，规则: \(chapterListRule)")
-
-        guard let chapterArray = try? LegadoRuleParser.jsonObjects(from: json, rule: chapterListRule),
-              !chapterArray.isEmpty else {
-            print("❌ 无法从JSON中获取章节数组: \(chapterListRule)")
-            return chapters
-        }
-        
-        print("✅ 找到 \(chapterArray.count) 个章节")
-
-        // 从 bookUrl 中提取 book_id（如果存在）
-        var bookId: String? = nil
-        if let urlComponents = URLComponents(string: bookUrl),
-           let pathComponents = urlComponents.path.components(separatedBy: "/").last {
-            bookId = pathComponents
-            print("📦 从 bookUrl 提取 book_id: \(bookId ?? "nil")")
-        }
-
-        // 解析每个章节
-        for (index, chapterData) in chapterArray.enumerated() {
-            var title = ""
-            var url = ""
-
-            // 解析章节名
-            if let nameRule = rule.chapterName {
-                // 检查是否包含正则替换规则（##）
-                if nameRule.contains("##") {
-                    let parts = nameRule.components(separatedBy: "##")
-                    if parts.count >= 2 {
-                        // 第一部分是字段名，第二部分是正则替换规则
-                        let fieldRule = parts[0]
-                        let regexRule = parts[1]
-
-                        // 提取字段值
-                        var fieldValue = extractJSONValue(from: chapterData, rule: fieldRule)
-
-                        // 应用正则替换（移除匹配的内容）
-                        let patterns = regexRule.components(separatedBy: "|")
-                        for pattern in patterns {
-                            if !pattern.isEmpty {
-                                fieldValue = fieldValue.replacingOccurrences(
-                                    of: pattern,
-                                    with: "",
-                                    options: .regularExpression
-                                )
-                            }
-                        }
-
-                        title = fieldValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else {
-                        title = extractJSONValue(from: chapterData, rule: nameRule)
-                    }
-                } else {
-                    title = extractJSONValue(from: chapterData, rule: nameRule)
-                }
-
-                print("📖 章节 \(index): \(title)")
+        for var row in rows {
+            try Task.checkCancellation()
+            if row["book_id"] == nil { row["book_id"] = fallbackID }
+            func read(_ field: String?) throws -> String {
+                try LegadoRuleParser.jsonField(from: row, rule: field ?? "", baseURL: baseURL, jsLib: jsLib)
             }
-
-            // 解析章节URL - 可能包含JS或模板变量
-            if let urlRule = rule.chapterUrl {
-                // 69书吧的chapterUrl规则: "$.itemid\n<js>\nlet bookid = java.get('bookid');\n`/content?bookid=${bookid}&itemid=${result}`;\n</js>"
-                if containsJavaScript(urlRule) {
-                    let segments = RuleAnalyzer.splitRule(urlRule)
-                    var fieldValue = ""
-
-                    // 先提取字段值
-                    for segment in segments {
-                        if segment.mode != .js && !segment.content.isEmpty {
-                            fieldValue = extractJSONValue(from: chapterData, rule: segment.content)
-                            break
-                        }
-                    }
-
-                    // 执行JS构造URL
-                    for segment in segments {
-                        if segment.mode == .js {
-                            let variables: [String: Any] = ["result": fieldValue]
-                            if let jsResult = try? JavaScriptEngine.shared.evaluate(segment.content, variables: variables, jsLib: nil) {
-                                url = jsResult.toString() ?? ""
-                            }
-                            break
-                        }
-                    }
-                } else if urlRule.contains("{{") {
-                    // 包含模板变量，需要替换
-                    // 创建合并的数据字典（章节数据 + book_id）
-                    var mergedData = chapterData
-                    if let bookId = bookId {
-                        mergedData["book_id"] = bookId
-                    }
-                    url = replaceTemplates(in: urlRule, with: mergedData)
-                } else {
-                    url = extractJSONValue(from: chapterData, rule: urlRule)
-                }
-            }
-            
-            // 处理相对URL
-            if !url.isEmpty {
-                url = resolveUrl(url, baseUrl: baseURL)
-                
-                var chapter = BookChapter(url: url, title: title, bookUrl: bookUrl, index: index)
-                if let vipRule = rule.isVip, !vipRule.isEmpty {
-                    chapter.isVip = isTruthy(extractJSONValue(from: chapterData, rule: vipRule))
-                }
-                if let payRule = rule.isPay, !payRule.isEmpty {
-                    chapter.isPay = isTruthy(extractJSONValue(from: chapterData, rule: payRule))
-                }
-                if let updateRule = rule.updateTime, !updateRule.isEmpty {
-                    chapter.tag = extractJSONValue(from: chapterData, rule: updateRule)
-                }
-                chapter.variable = JavaScriptEngine.shared.savedVariables
-                chapters.append(chapter)
-            }
+            let title = try read(rule.chapterName).trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = resolveUrl(try read(rule.chapterUrl), baseUrl: baseURL)
+            guard !title.isEmpty, !url.isEmpty else { continue }
+            var chapter = BookChapter(url: url, title: title, bookUrl: bookUrl, index: chapters.count)
+            chapter.isVip = isTruthy(try? read(rule.isVip))
+            chapter.isPay = isTruthy(try? read(rule.isPay))
+            if let update = rule.updateTime { chapter.tag = try? read(update) }
+            chapter.variable = JavaScriptEngine.shared.savedVariables
+            chapters.append(chapter)
         }
-        
-        print("✅ 解析完成，共 \(chapters.count) 个章节")
         return chapters
     }
-    
+
     // 解析正文内容
     private func parseContent(html: String, rule: ContentRule?, baseURL: String = "", jsLib: String? = nil) throws -> String {
         guard let rule = rule, let contentRule = rule.content else {
@@ -1663,8 +1262,13 @@ class BookSourceEngine {
         }
         
         // 检查是否是JSON响应
-        if source.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
-            return try parseContentWithJSON(json: source, rule: rule)
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),
+           let object = try? JSONSerialization.jsonObject(with: Data(source.utf8)) {
+            // 未命中指定字段时交给上层空正文保护，不能把错误对象或整份响应当作正文。
+            let content = try LegadoRuleParser.jsonField(from: object, rule: contentRule, baseURL: baseURL,
+                                                         jsLib: jsLib, rawResponse: source)
+            return applyReplaceRule(content: content, replaceRule: rule.replaceRegex ?? "")
         }
         
         // 检查是否使用JS规则
@@ -1725,35 +1329,6 @@ class BookSourceEngine {
         return content
     }
     
-    // 使用JSON解析章节内容
-    private func parseContentWithJSON(json: String, rule: ContentRule) throws -> String {
-        print("📦 使用JSON解析章节内容")
-        print("📦 原始JSON前300字符: \(json.prefix(300))")
-        print("📦 Content规则: \(rule.content ?? "nil")")
-        
-        guard let contentRule = rule.content else {
-            print("❌ 没有content规则")
-            throw BookSourceError.noRule
-        }
-
-        var content = (try? LegadoRuleParser.jsonValue(from: json, rule: contentRule)) ?? ""
-        if content.isEmpty,
-           let dataContent = try? LegadoRuleParser.jsonValue(from: json, rule: "$.data") {
-            content = dataContent
-        }
-        if content.isEmpty {
-            content = (try? LegadoRuleParser.jsonValue(from: json, rule: "$.content")) ?? ""
-        }
-        
-        if content.isEmpty || content == "Optional(<null>)" || content == "<null>" {
-            print("❌ 未找到有效内容")
-            throw BookSourceError.parseError
-        }
-        
-        print("✅ 最终返回内容长度: \(content.count)")
-        return content
-    }
-    
     // 应用替换规则
     private func applyReplaceRule(content: String, replaceRule: String) -> String {
         var result = content
@@ -1800,7 +1375,6 @@ class BookSourceEngine {
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
                 return json
             }
-            print("⚠️ 动态 header 未返回有效对象")
             return nil
         }
         
@@ -1856,7 +1430,6 @@ class BookSourceEngine {
                     if let firstPart = parts.first?.trimmingCharacters(in: .whitespaces), !firstPart.isEmpty {
                         expression = firstPart
                         needsReplacement = true
-                        print("⚠️ 从复合表达式中提取变量: \(expression)")
                     }
                 }
                 
@@ -1878,7 +1451,6 @@ class BookSourceEngine {
                     result = (result as NSString).replacingCharacters(in: fullRange, with: "\(value)")
                 } else {
                     // 对于无法计算的表达式，尝试提取默认值
-                    print("⚠️ 无法计算表达式，尝试使用默认值: \(expression)")
                     
                     // 尝试提取默认值 (pattern: expression || defaultValue)
                     if let orIndex = expression.range(of: "||") {
@@ -1939,7 +1511,6 @@ class BookSourceEngine {
         for pattern in unsupportedPatterns {
             if let regex = try? NSRegularExpression(pattern: pattern, options: []),
                regex.firstMatch(in: expression, options: [], range: NSRange(location: 0, length: expression.count)) != nil {
-                print("⚠️ 表达式包含不支持的语法: \(expr)")
                 return nil
             }
         }
@@ -1949,7 +1520,6 @@ class BookSourceEngine {
         let testExpression = expression.replacingOccurrences(of: "page", with: "")
         if let safeRegex = try? NSRegularExpression(pattern: safePattern, options: []),
            safeRegex.firstMatch(in: testExpression, options: [], range: NSRange(location: 0, length: testExpression.count)) == nil {
-            print("⚠️ 表达式包含不安全的字符: \(expr)")
             return nil
         }
 
@@ -1963,7 +1533,6 @@ class BookSourceEngine {
         let finalPattern = "^[0-9+\\-*/()]+$"
         if let finalRegex = try? NSRegularExpression(pattern: finalPattern, options: []),
            finalRegex.firstMatch(in: expression, options: [], range: NSRange(location: 0, length: expression.count)) == nil {
-            print("⚠️ 表达式格式不正确: \(expression)")
             return nil
         }
 
@@ -1973,7 +1542,6 @@ class BookSourceEngine {
             return result.intValue
         }
 
-        print("⚠️ 无法计算表达式: \(expression)")
         return nil
     }
 
@@ -1997,9 +1565,10 @@ class BookSourceEngine {
     private func resolveUrl(_ urlString: String, baseUrl: String) -> String {
         let value = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return "" }
-        guard let base = URL(string: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let resolved = URL(string: value, relativeTo: base) else { return value }
-        return resolved.absoluteURL.absoluteString
+        let parts = SourceRequest.splitOptions(value)
+        guard !parts.address.isEmpty, let base = URL(string: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let resolved = URL(string: parts.address, relativeTo: base) else { return value }
+        return resolved.absoluteURL.absoluteString + parts.suffix
     }
     
     // 检查规则是否包含JavaScript代码
@@ -2015,6 +1584,7 @@ class BookSourceEngine {
 // 搜索书籍结果
 struct SearchBook: Identifiable {
     let id = UUID()
+    var fromStaticResponse = false
     var variable: String?
     var name: String = ""
     var author: String = ""
@@ -2061,10 +1631,7 @@ extension BookSourceEngine {
                         let value = try parseRuleValue(element: doc, rule: selector, html: html, baseUrl: "")
                         variables[key] = value
                         JavaScriptEngine.shared.putVariable(key, value: value)
-                        print("  📌 保存变量: \(key) = \(value.prefix(50))")
-                    } catch {
-                        print("  ⚠️ 解析变量\(key)失败: \(error)")
-                    }
+                    } catch { continue }
                 }
             }
         }
@@ -2164,6 +1731,7 @@ extension BookSourceEngine {
 // 书源错误
 enum BookSourceError: Error, LocalizedError {
     case noSearchUrl
+    case searchScript(String, JavaScriptError)
     case noRule
     case parseError
     case unsupportedJavaScript(sourceName: String)
@@ -2171,6 +1739,8 @@ enum BookSourceError: Error, LocalizedError {
     
     var errorDescription: String? {
         switch self {
+        case .searchScript(let stage, let error):
+            return "\(stage)：\(error.localizedDescription)"
         case .noSearchUrl:
             return "书源未配置搜索地址"
         case .noRule:

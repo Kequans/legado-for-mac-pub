@@ -7,42 +7,86 @@ class BookChapterDAO {
     
     // 保存章节
     func save(_ chapter: BookChapter) throws {
-        try db?.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO book_chapters (
-                    url, title, bookUrl, "index", isVip, isPay,
-                    resourceUrl, tag, start, end, variable,
-                    startFragmentId, endFragmentId
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
-                chapter.url, chapter.title, chapter.bookUrl, chapter.index,
-                chapter.isVip, chapter.isPay, chapter.resourceUrl, chapter.tag,
-                chapter.start, chapter.end, chapter.variable,
-                chapter.startFragmentId, chapter.endFragmentId
-            ])
-        }
+        try saveAll([chapter])
     }
-    
-    // 批量保存章节
+
     func saveAll(_ chapters: [BookChapter]) throws {
-        try db?.write { db in
-            for chapter in chapters {
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO book_chapters (
-                        url, title, bookUrl, "index", isVip, isPay,
-                        resourceUrl, tag, start, end, variable,
-                        startFragmentId, endFragmentId
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, arguments: [
-                    chapter.url, chapter.title, chapter.bookUrl, chapter.index,
-                    chapter.isVip, chapter.isPay, chapter.resourceUrl, chapter.tag,
-                    chapter.start, chapter.end, chapter.variable,
-                    chapter.startFragmentId, chapter.endFragmentId
-                ])
-            }
+        guard let db else { throw DatabaseError.notInitialized }
+        try db.write { db in
+            for chapter in chapters { try save(chapter, in: db) }
         }
     }
+
+    func save(_ chapter: BookChapter, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO book_chapters (
+                url, title, bookUrl, "index", isVip, isPay,
+                resourceUrl, tag, start, end, variable,
+                startFragmentId, endFragmentId
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [
+            chapter.url, chapter.title, chapter.bookUrl, chapter.index,
+            chapter.isVip, chapter.isPay, chapter.resourceUrl, chapter.tag,
+            chapter.start, chapter.end, chapter.variable,
+            chapter.startFragmentId, chapter.endFragmentId
+        ])
+    }
     
+    /// 仅用于完整的在线目录。缺页、乱序、跨书或明显截断时保留旧目录。
+    func replaceDirectory(bookUrl: String, chapters: [BookChapter]) throws -> Book {
+        guard let db else { throw DatabaseError.notInitialized }
+        guard !chapters.isEmpty, Set(chapters.map(\.url)).count == chapters.count,
+              chapters.enumerated().allSatisfy({ index, item in
+                  item.bookUrl == bookUrl && item.index == index && !item.url.isEmpty
+              }) else { throw DatabaseError.invalidData }
+        return try db.write { db in
+            guard var book = try Book.fetchOne(db, sql: "SELECT * FROM books WHERE bookUrl = ?", arguments: [bookUrl])
+            else { throw DatabaseError.invalidData }
+            let old = try BookChapter.fetchAll(db, sql: """
+                SELECT * FROM book_chapters WHERE bookUrl = ? ORDER BY "index"
+                """, arguments: [bookUrl])
+            let oldByIndex = Dictionary(grouping: old, by: \.index)
+            guard chapters.count >= oldByIndex.count else { throw DatabaseError.shortDirectory }
+            let byURL = Dictionary(uniqueKeysWithValues: chapters.map { ($0.url, $0.index) })
+            let byTitle = Dictionary(grouping: chapters, by: \.title)
+            func remap(_ index: Int, _ title: String?) -> Int? {
+                let candidates = oldByIndex[index] ?? []
+                let prior = candidates.count == 1 ? candidates.first : candidates.first { $0.title == title }
+                if let prior, let match = byURL[prior.url] { return match }
+                if let title, let matches = byTitle[title], matches.count == 1 { return matches.first?.index }
+                return nil
+            }
+            let target = remap(book.durChapterIndex, book.durChapterTitle)
+                ?? min(max(0, book.durChapterIndex), chapters.count - 1)
+            book.durChapterIndex = target
+            book.durChapterTitle = chapters[target].title
+            book.totalChapterNum = chapters.count
+            book.latestChapterTitle = chapters.last?.title
+            book.lastCheckTime = Int64(Date().timeIntervalSince1970)
+            let marks = try Row.fetchAll(db, sql: "SELECT id, chapterIndex, chapterName FROM bookmarks WHERE bookUrl = ?", arguments: [bookUrl])
+            for mark in marks {
+                let id: String = mark["id"]
+                if let index = remap(mark["chapterIndex"], mark["chapterName"]) {
+                    try db.execute(sql: "UPDATE bookmarks SET chapterIndex = ?, chapterName = ? WHERE id = ?",
+                                   arguments: [index, chapters[index].title, id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM book_chapters WHERE bookUrl = ?", arguments: [bookUrl])
+            for chapter in chapters { try save(chapter, in: db) }
+            try db.execute(sql: """
+                DELETE FROM chapter_contents WHERE bookUrl = ? AND NOT EXISTS (
+                    SELECT 1 FROM book_chapters WHERE bookUrl = ? AND url = chapter_contents.chapterUrl
+                )
+                """, arguments: [bookUrl, bookUrl])
+            try db.execute(sql: """
+                UPDATE books SET totalChapterNum = ?, latestChapterTitle = ?, lastCheckTime = ?,
+                    durChapterIndex = ?, durChapterTitle = ? WHERE bookUrl = ?
+                """, arguments: [chapters.count, book.latestChapterTitle, book.lastCheckTime,
+                                  target, book.durChapterTitle, bookUrl])
+            return book
+        }
+    }
+
     // 获取书籍的所有章节
     func getChapters(bookUrl: String) throws -> [BookChapter] {
         guard let db = db else { return [] }
@@ -64,10 +108,10 @@ class BookChapterDAO {
     }
     
     // 获取指定章节
-    func get(url: String) throws -> BookChapter? {
+    func get(bookUrl: String, url: String) throws -> BookChapter? {
         guard let db = db else { return nil }
         return try db.read { db in
-            try BookChapter.fetchOne(db, sql: "SELECT * FROM book_chapters WHERE url = ?", arguments: [url])
+            try BookChapter.fetchOne(db, sql: "SELECT * FROM book_chapters WHERE bookUrl = ? AND url = ?", arguments: [bookUrl, url])
         }
     }
     

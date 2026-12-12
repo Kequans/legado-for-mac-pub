@@ -10,8 +10,12 @@ struct BookSourceView: View {
     @State private var searchText = ""
     @State private var selectedSources: Set<String> = [] // 选中的书源ID集合
     @State private var isSelectionMode = false // 是否处于选择模式
+    @State private var confirmBatchDelete = false
 
     var body: some View {
+        let displayed = filteredSources
+        let displayedIDs = Set(displayed.map(\.id))
+        let hiddenCount = selectedSources.subtracting(displayedIDs).count
         VStack(spacing: 0) {
             // 工具栏
             HStack {
@@ -24,7 +28,7 @@ struct BookSourceView: View {
                 if isSelectionMode {
                     // 选择模式下的操作按钮
                     Button(action: {
-                        deleteSelectedSources()
+                        confirmBatchDelete = true
                     }) {
                         Label("删除选中", systemImage: "trash")
                     }
@@ -81,30 +85,33 @@ struct BookSourceView: View {
             .cornerRadius(8)
             .padding(.horizontal)
             
+            if isSelectionMode {
+                selectionBar(displayedIDs: displayedIDs, hiddenCount: hiddenCount)
+            }
+
             Divider()
                 .padding(.top)
-            
-            // 书源列表
-            List(filteredSources) { source in
-                HStack(spacing: 12) {
-                    // 选择模式下显示复选框
+
+            List(displayed) { source in
+                Group {
                     if isSelectionMode {
-                        Button(action: {
+                        let selected = selectedSources.contains(source.id)
+                        Button {
                             toggleSelection(source)
-                        }) {
-                            Image(systemName: selectedSources.contains(source.bookSourceUrl) ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(selectedSources.contains(source.bookSourceUrl) ? .accentColor : .secondary)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(selected ? .accentColor : .secondary)
+                                BookSourceRow(source: source)
+                            }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                    }
-
-                    BookSourceRow(source: source)
-                }
-                .onTapGesture {
-                    if isSelectionMode {
-                        toggleSelection(source)
+                        .accessibilityValue(selected ? "已选中" : "未选中")
                     } else {
-                        selectedSource = source
+                        BookSourceRow(source: source)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedSource = source }
                     }
                 }
                 .contextMenu {
@@ -121,6 +128,19 @@ struct BookSourceView: View {
                         }
                     }
                 }
+            }
+        }
+        .onChange(of: viewModel.sources.map(\.id)) { ids in
+            selectedSources.formIntersection(ids)
+        }
+        .alert("删除选中的 \(selectedSources.count) 个书源？", isPresented: $confirmBatchDelete) {
+            Button("取消", role: .cancel) { }
+            Button("删除", role: .destructive) { deleteSelectedSources() }
+        } message: {
+            if hiddenCount > 0 {
+                Text("包含当前筛选结果之外的 \(hiddenCount) 个书源。删除后无法撤销。")
+            } else {
+                Text("删除后无法撤销。")
             }
         }
         .sheet(isPresented: $showImport) {
@@ -160,12 +180,34 @@ struct BookSourceView: View {
         }
     }
 
-    private func toggleSelection(_ source: BookSource) {
-        if selectedSources.contains(source.bookSourceUrl) {
-            selectedSources.remove(source.bookSourceUrl)
-        } else {
-            selectedSources.insert(source.bookSourceUrl)
+    private func selectionBar(displayedIDs: Set<String>, hiddenCount: Int) -> some View {
+        let allSelected = !displayedIDs.isEmpty && displayedIDs.isSubset(of: selectedSources)
+        return HStack {
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected {
+                    selectedSources.subtract(displayedIDs)
+                } else {
+                    selectedSources.formUnion(displayedIDs)
+                }
+            }
+            Button("反选") {
+                selectedSources.formSymmetricDifference(displayedIDs)
+            }
+            Spacer()
+            Text("已选 \(selectedSources.count) 个")
+            if hiddenCount > 0 {
+                Text("（含筛选外 \(hiddenCount) 个）")
+                    .foregroundColor(.secondary)
+            }
         }
+        .disabled(displayedIDs.isEmpty)
+        .help("全选、取消全选和反选只影响当前筛选结果")
+        .padding(.horizontal)
+        .padding(.top, 10)
+    }
+
+    private func toggleSelection(_ source: BookSource) {
+        selectedSources.formSymmetricDifference([source.id])
     }
 
     private func deleteSelectedSources() {

@@ -15,42 +15,46 @@ class RSSSourceDAO {
         }
 
         try db.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO rss_sources (
-                    sourceUrl, sourceName, sourceIcon, sourceGroup,
-                    enabled, enableJs, enabledCookieJar, customOrder, lastUpdateTime,
-                    ruleArticles, ruleNextUrl, ruleTitle, ruleLink,
-                    ruleDescription, ruleContent, ruleImage, rulePubDate,
-                    header, articleStyle, singleUrl, sortUrl, loadWithBaseUrl
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [
-                    source.sourceUrl,
-                    source.sourceName,
-                    source.sourceIcon,
-                    source.sourceGroup,
-                    source.enabled ? 1 : 0,
-                    source.enableJs ? 1 : 0,
-                    source.enabledCookieJar ? 1 : 0,
-                    source.customOrder,
-                    source.lastUpdateTime,
-                    source.ruleArticles,
-                    source.ruleNextUrl,
-                    source.ruleTitle,
-                    source.ruleLink,
-                    source.ruleDescription,
-                    source.ruleContent,
-                    source.ruleImage,
-                    source.rulePubDate,
-                    source.header,
-                    source.articleStyle,
-                    source.singleUrl ? 1 : 0,
-                    source.sortUrl,
-                    source.loadWithBaseUrl ? 1 : 0
-                ]
-            )
-            print("✅ [DAO] SQL执行成功")
+            try save(source, in: db)
         }
+    }
+
+    func save(_ source: RSSSource, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO rss_sources (
+                sourceUrl, sourceName, sourceIcon, sourceGroup,
+                enabled, enableJs, enabledCookieJar, customOrder, lastUpdateTime,
+                ruleArticles, ruleNextUrl, ruleTitle, ruleLink,
+                ruleDescription, ruleContent, ruleImage, rulePubDate,
+                header, articleStyle, singleUrl, sortUrl, loadWithBaseUrl
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            arguments: [
+                source.sourceUrl,
+                source.sourceName,
+                source.sourceIcon,
+                source.sourceGroup,
+                source.enabled ? 1 : 0,
+                source.enableJs ? 1 : 0,
+                source.enabledCookieJar ? 1 : 0,
+                source.customOrder,
+                source.lastUpdateTime,
+                source.ruleArticles,
+                source.ruleNextUrl,
+                source.ruleTitle,
+                source.ruleLink,
+                source.ruleDescription,
+                source.ruleContent,
+                source.ruleImage,
+                source.rulePubDate,
+                source.header,
+                source.articleStyle,
+                source.singleUrl ? 1 : 0,
+                source.sortUrl,
+                source.loadWithBaseUrl ? 1 : 0
+            ]
+        )
+        print("✅ [DAO] SQL执行成功")
     }
 
     /// 批量保存订阅源
@@ -158,76 +162,46 @@ class RSSSourceDAO {
 
     /// 保存文章
     func save(_ article: Article) throws {
-        guard let db = dbManager.getDatabase() else {
-            throw DatabaseError.notInitialized
-        }
-
-        try db.write { db in
-            try db.execute(sql: """
-                INSERT INTO articles (
-                    link, title, sourceUrl, description, content,
-                    imageUrl, pubDate, isRead, isFavorite, readTime
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(link) DO UPDATE SET
-                    title = excluded.title,
-                    sourceUrl = excluded.sourceUrl,
-                    description = excluded.description,
-                    content = COALESCE(excluded.content, articles.content),
-                    imageUrl = excluded.imageUrl,
-                    pubDate = excluded.pubDate
-                """,
-                arguments: [
-                    article.link,
-                    article.title,
-                    article.sourceUrl,
-                    article.description,
-                    article.content,
-                    article.imageUrl,
-                    article.pubDate.map { Int64($0.timeIntervalSince1970) },
-                    article.isRead ? 1 : 0,
-                    article.isFavorite ? 1 : 0,
-                    article.readTime.map { Int64($0.timeIntervalSince1970) }
-                ]
-            )
-        }
+        try saveAll([article])
     }
 
-    /// 批量保存文章
     func saveAll(_ articles: [Article]) throws {
         guard let db = dbManager.getDatabase() else {
             throw DatabaseError.notInitialized
         }
 
         try db.write { db in
-            for article in articles {
-                try db.execute(sql: """
-                    INSERT INTO articles (
-                        link, title, sourceUrl, description, content,
-                        imageUrl, pubDate, isRead, isFavorite, readTime
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(link) DO UPDATE SET
-                        title = excluded.title,
-                        sourceUrl = excluded.sourceUrl,
-                        description = excluded.description,
-                        content = COALESCE(excluded.content, articles.content),
-                        imageUrl = excluded.imageUrl,
-                        pubDate = excluded.pubDate
-                    """,
-                    arguments: [
-                        article.link,
-                        article.title,
-                        article.sourceUrl,
-                        article.description,
-                        article.content,
-                        article.imageUrl,
-                        article.pubDate.map { Int64($0.timeIntervalSince1970) },
-                        article.isRead ? 1 : 0,
-                        article.isFavorite ? 1 : 0,
-                        article.readTime.map { Int64($0.timeIntervalSince1970) }
-                    ]
-                )
-            }
+            for article in articles { try save(article, in: db) }
         }
+    }
+
+    func save(_ article: Article, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT INTO articles (
+                link, title, sourceUrl, description, content,
+                imageUrl, pubDate, isRead, isFavorite, readTime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(link) DO UPDATE SET
+                title = excluded.title,
+                sourceUrl = excluded.sourceUrl,
+                description = excluded.description,
+                content = COALESCE(excluded.content, articles.content),
+                imageUrl = excluded.imageUrl,
+                pubDate = excluded.pubDate
+            """,
+            arguments: [
+                article.link,
+                article.title,
+                article.sourceUrl,
+                article.description,
+                article.content,
+                article.imageUrl,
+                article.pubDate.map { Int64($0.timeIntervalSince1970) },
+                article.isRead ? 1 : 0,
+                article.isFavorite ? 1 : 0,
+                article.readTime.map { Int64($0.timeIntervalSince1970) }
+            ]
+        )
     }
 
     /// 删除文章
@@ -422,21 +396,6 @@ class RSSSourceDAO {
             } else {
                 return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM articles WHERE isRead = 0") ?? 0
             }
-        }
-    }
-}
-
-/// 数据库错误
-enum DatabaseError: Error, LocalizedError {
-    case notInitialized
-    case invalidData
-
-    var errorDescription: String? {
-        switch self {
-        case .notInitialized:
-            return "数据库未初始化"
-        case .invalidData:
-            return "无效的数据"
         }
     }
 }

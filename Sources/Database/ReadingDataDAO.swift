@@ -11,49 +11,37 @@ final class ReadingDataDAO {
     // MARK: - 书签
 
     func saveBookmark(_ bookmark: Bookmark) throws {
-        guard let db else { throw DatabaseError.notInitialized }
-        try db.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO bookmarks (
-                    id, bookUrl, bookName, chapterIndex, chapterPos,
-                    chapterName, bookText, content, time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
-                bookmark.id.uuidString,
-                bookmark.bookUrl,
-                bookmark.bookName,
-                bookmark.chapterIndex,
-                bookmark.chapterPos,
-                bookmark.chapterName,
-                bookmark.bookText,
-                bookmark.content,
-                bookmark.time
-            ])
-        }
+        try saveBookmarks([bookmark])
     }
 
     func saveBookmarks(_ bookmarks: [Bookmark]) throws {
         guard let db else { throw DatabaseError.notInitialized }
         try db.write { db in
             for bookmark in bookmarks {
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO bookmarks (
-                        id, bookUrl, bookName, chapterIndex, chapterPos,
-                        chapterName, bookText, content, time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, arguments: [
-                    bookmark.id.uuidString,
-                    bookmark.bookUrl,
-                    bookmark.bookName,
-                    bookmark.chapterIndex,
-                    bookmark.chapterPos,
-                    bookmark.chapterName,
-                    bookmark.bookText,
-                    bookmark.content,
-                    bookmark.time
-                ])
+                guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM books WHERE bookUrl = ?)",
+                                        arguments: [bookmark.bookUrl]) == true else { throw DatabaseError.invalidData }
+                try saveBookmark(bookmark, in: db)
             }
         }
+    }
+
+    func saveBookmark(_ bookmark: Bookmark, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO bookmarks (
+                id, bookUrl, bookName, chapterIndex, chapterPos,
+                chapterName, bookText, content, time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [
+            bookmark.id.uuidString,
+            bookmark.bookUrl,
+            bookmark.bookName,
+            bookmark.chapterIndex,
+            bookmark.chapterPos,
+            bookmark.chapterName,
+            bookmark.bookText,
+            bookmark.content,
+            bookmark.time
+        ])
     }
 
     func getBookmarks(bookUrl: String? = nil) throws -> [Bookmark] {
@@ -113,11 +101,15 @@ final class ReadingDataDAO {
     func saveReadRecord(_ record: ReadRecord) throws {
         guard let db else { throw DatabaseError.notInitialized }
         try db.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO read_records (bookName, readTime, time)
-                VALUES (?, ?, ?)
-            """, arguments: [record.bookName, record.readTime, record.time])
+            try saveReadRecord(record, in: db)
         }
+    }
+
+    func saveReadRecord(_ record: ReadRecord, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO read_records (bookName, readTime, time)
+            VALUES (?, ?, ?)
+        """, arguments: [record.bookName, record.readTime, record.time])
     }
 
     func getReadRecords(limit: Int = 200) throws -> [ReadRecord] {
@@ -139,47 +131,32 @@ final class ReadingDataDAO {
     // MARK: - 替换规则
 
     func saveReplaceRule(_ rule: ReplaceRule) throws {
-        guard let db else { throw DatabaseError.notInitialized }
-        try db.write { db in
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO replace_rules (
-                    id, name, "group", pattern, replacement, "order", enabled, isRegex, scope
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
-                rule.id.uuidString,
-                rule.name,
-                rule.group,
-                rule.pattern,
-                rule.replacement,
-                rule.order,
-                rule.enabled,
-                rule.isRegex,
-                rule.scope
-            ])
-        }
+        try saveReplaceRules([rule])
     }
 
     func saveReplaceRules(_ rules: [ReplaceRule]) throws {
         guard let db else { throw DatabaseError.notInitialized }
         try db.write { db in
-            for rule in rules {
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO replace_rules (
-                        id, name, "group", pattern, replacement, "order", enabled, isRegex, scope
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, arguments: [
-                    rule.id.uuidString,
-                    rule.name,
-                    rule.group,
-                    rule.pattern,
-                    rule.replacement,
-                    rule.order,
-                    rule.enabled,
-                    rule.isRegex,
-                    rule.scope
-                ])
-            }
+            for rule in rules { try saveReplaceRule(rule, in: db) }
         }
+    }
+
+    func saveReplaceRule(_ rule: ReplaceRule, in db: Database) throws {
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO replace_rules (
+                id, name, "group", pattern, replacement, "order", enabled, isRegex, scope
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, arguments: [
+            rule.id.uuidString,
+            rule.name,
+            rule.group,
+            rule.pattern,
+            rule.replacement,
+            rule.order,
+            rule.enabled,
+            rule.isRegex,
+            rule.scope
+        ])
     }
 
     func getReplaceRules() throws -> [ReplaceRule] {

@@ -30,6 +30,15 @@ class JavaScriptEngine {
     private var network: NetworkManager = .shared
     private var requestHeaders: [String: String] = [:]
     
+    // 仅本次解析操作忽略源站的自动 Cookie；脚本无权删除全局存储。
+    private var cookieFreeHost: String?
+
+    func ignoresStoredCookies(for url: URL) -> Bool {
+        guard let cookieFreeHost else { return false }
+        return url.host?.lowercased() == cookieFreeHost
+    }
+
+    private var loadedLibrary: String?
     private var context: JSContext
     private var cache: [String: String] = [:] // 全局缓存，用于java.put/get
     
@@ -40,13 +49,8 @@ class JavaScriptEngine {
     
     /// 设置JavaScript执行环境
     private func setupEnvironment() {
-        // 设置异常处理
-        context.exceptionHandler = { context, exception in
-            if let error = exception?.toString() {
-                print("JavaScript执行错误: \(error)")
-            }
-        }
-        
+        // 使用 JavaScriptCore 默认异常处理：由 evaluate 读取异常并交给当前书源，
+        // 不在回调中吞掉异常或将脚本、请求头及响应打印到控制台。
         // 注入常用的Java对象模拟
         setupJavaObjects()
         
@@ -131,6 +135,22 @@ class JavaScriptEngine {
 
     /// 设置网络请求函数
     private func setupNetworkFunctions() {
+        let removeCookie: @convention(block) (String) -> String = { [weak self] value in
+            guard let self else { return "" }
+            let source = self.bindings["source"] as? [String: Any]
+            guard let key = source?["bookSourceUrl"] as? String,
+                  let host = URL(string: key.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased(),
+                  URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() == host else {
+                self.context.exception = JSValue(newErrorFromMessage: "仅支持当前书源的 Cookie 隔离", in: self.context)
+                return ""
+            }
+            self.cookieFreeHost = host
+            return ""
+        }
+        let cookie = JSValue(newObjectIn: context)!
+        cookie.setObject(removeCookie, forKeyedSubscript: "removeCookie" as NSString)
+        context.setObject(cookie, forKeyedSubscript: "cookie" as NSString)
+
         let fetch: @convention(block) (String) -> JSValue = { [weak self] url in
             guard let self else { return JSValue() }
             do { return self.makeResponse(try self.fetchSynchronously([url]).first ?? "") }
@@ -154,7 +174,6 @@ class JavaScriptEngine {
         // _putCache - 使用self.cache
         let putCache: @convention(block) (String, String) -> Void = { [weak self] key, value in
             self?.cache[key] = value
-            print("💾 保存到缓存: \(key) = \(value)")
         }
         context.setObject(putCache, forKeyedSubscript: "_putCache" as NSString)
         
@@ -167,15 +186,11 @@ class JavaScriptEngine {
                !currentVars.isUndefined,
                let value = currentVars.objectForKeyedSubscript(key as NSString),
                !value.isUndefined && !value.isNull {
-                let stringValue = value.toString()
-                print("💾 从variables读取: \(key) = \(stringValue ?? "nil")")
-                return stringValue
+                return value.toString()
             }
 
             // 2. 再从全局cache中获取
-            let value = self.cache[key]
-            print("💾 从缓存读取: \(key) = \(value ?? "nil")")
-            return value
+            return self.cache[key]
         }
         context.setObject(getCache, forKeyedSubscript: "_getCache" as NSString)
 
@@ -185,6 +200,11 @@ class JavaScriptEngine {
         context.setObject(removeCache, forKeyedSubscript: "_removeCache" as NSString)
     }
     
+    // 解析 JS 返回的 JSON 字符串时也必须使用当前操作的虚拟机。
+    func makeArray(_ rows: [[String: Any]]) -> JSValue {
+        JSValue(object: rows, in: context)
+    }
+
     private func makeResponse(_ text: String) -> JSValue {
         let object = JSValue(newObjectIn: context)!
         let body: @convention(block) () -> String = { text }
@@ -246,20 +266,14 @@ class JavaScriptEngine {
         // JSContext 会保留上一次异常；每次执行前清理，避免把旧错误误判为本次错误。
         localContext.exception = nil
         
-        // 如果有jsLib，先执行它
-        if let jsLib = jsLib, !jsLib.isEmpty {
+        // 同一解析操作内只加载一次，避免每一行再次声明库内的 let/const。
+        if let jsLib, !jsLib.isEmpty, loadedLibrary != jsLib {
             localContext.evaluateScript(jsLib)
+            if let exception = localContext.exception {
+                throw JavaScriptError.scriptException("书源 JS 库：" + Self.diagnostic(exception))
+            }
+            loadedLibrary = jsLib
         }
-        
-        // 预处理JS代码，转换不支持的语法
-        let processedScript = preprocessScript(script)
-        
-        // 包装JS代码在函数作用域中，并确保返回最后的表达式
-        let wrappedScript = """
-        (function() {
-            \(processedScript)
-        })()
-        """
         
         // 将variables存储到_currentVariables，供java.get()访问
         let varsObject = localContext.objectForKeyedSubscript("Object").invokeMethod("create", withArguments: [NSNull()])!
@@ -270,32 +284,7 @@ class JavaScriptEngine {
 
         // 注入变量
         for (key, value) in variables {
-            if key == "java" {
-                // 为 java 对象创建包装，添加 getString 方法
-                if let jsValue = value as? JSValue {
-                    // 创建一个新对象，复制原对象的所有属性
-                    let javaObject = localContext.objectForKeyedSubscript("Object").invokeMethod("create", withArguments: [NSNull()])!
-
-                    // 复制所有属性
-                    if let dict = jsValue.toDictionary() {
-                        for (k, v) in dict {
-                            if let keyStr = k as? String {
-                                javaObject.setObject(v, forKeyedSubscript: keyStr as NSString)
-                            }
-                        }
-                    }
-
-                    // 添加 getString 方法
-                    let getString: @convention(block) (String) -> String? = { key in
-                        return javaObject.forProperty(key)?.toString()
-                    }
-                    javaObject.setObject(getString, forKeyedSubscript: "getString" as NSString)
-
-                    localContext.setObject(javaObject, forKeyedSubscript: key as NSString)
-                } else {
-                    localContext.setObject(value, forKeyedSubscript: key as NSString)
-                }
-            } else if key == "result" {
+            if key == "result" {
                 // 特殊处理result变量，添加toArray()方法支持（兼容Android阅读App）
                 if let arrayValue = value as? [[String: Any]] {
                     // 将Swift数组转换为JSValue
@@ -336,35 +325,46 @@ class JavaScriptEngine {
         localContext.objectForKeyedSubscript("java").setObject(getString, forKeyedSubscript: "getString" as NSString)
         localContext.objectForKeyedSubscript("java").setObject(getStrings, forKeyedSubscript: "getStringList" as NSString)
         if let source = localContext.objectForKeyedSubscript("source"), !source.isUndefined {
-            localContext.evaluateScript("source.getKey = function() { return this.bookSourceUrl; };")
+            localContext.evaluateScript("source.key = source.bookSourceUrl; source.getKey = function() { return this.bookSourceUrl; };")
         }
 
-        // 执行脚本
-        guard let result = localContext.evaluateScript(wrappedScript) else {
-            // 清理临时变量
-            localContext.setObject(JSValue(undefinedIn: localContext), forKeyedSubscript: "_currentVariables" as NSString)
-            throw JavaScriptError.evaluationFailed
+        defer {
+            let undefined = JSValue(undefinedIn: localContext)
+            localContext.setObject(undefined, forKeyedSubscript: "_currentVariables" as NSString)
+            if variables["__legadoFields"] != nil {
+                localContext.setObject(undefined, forKeyedSubscript: "__legadoFields" as NSString)
+            }
         }
-
-        // 检查异常
-        if let exception = localContext.exception {
-            let errorMsg = exception.toString() ?? "Unknown JavaScript error"
-            print("JavaScript执行详情 - 脚本: \(processedScript.prefix(100))...")
-            print("JavaScript执行详情 - 错误: \(errorMsg)")
-            // 清理临时变量
-            localContext.setObject(JSValue(undefinedIn: localContext), forKeyedSubscript: "_currentVariables" as NSString)
-            throw JavaScriptError.scriptException(errorMsg)
-        }
-
-        // 清理临时变量
-        localContext.setObject(JSValue(undefinedIn: localContext), forKeyedSubscript: "_currentVariables" as NSString)
-
+        let result = localContext.evaluateScript(Self.wrappedScript(script))
         try Task.checkCancellation()
+        if let exception = localContext.exception {
+            throw JavaScriptError.scriptException(Self.diagnostic(exception))
+        }
+        guard let result else { throw JavaScriptError.evaluationFailed }
         return result
     }
-    
+
+    // 脚本可主动抛出任意响应、令牌或请求头，只向 UI 和上层日志传递已知诊断。
+    private static func diagnostic(_ exception: JSValue) -> String {
+        let message = exception.toString() ?? ""
+        if message == "Error: 仅支持当前书源的 Cookie 隔离" { return "不能清除其他站点的 Cookie" }
+        let http = "Error: HTTP错误: "
+        if message.hasPrefix(http), let status = Int(message.dropFirst(http.count)), (100...599).contains(status) {
+            return "脚本请求返回 HTTP \(status)"
+        }
+        for kind in ["SyntaxError", "ReferenceError", "TypeError", "RangeError", "URIError", "EvalError"] {
+            if message.hasPrefix(kind + ":") { return kind }
+        }
+        return "脚本运行失败"
+    }
+
+    /// 仅生成代码，供运行时与离线纯语法检查共用。
+    static func wrappedScript(_ script: String) -> String {
+        "(function() {\n" + preprocessScript(script) + "\n})()"
+    }
+
     /// 预处理JavaScript代码，转换ES6+语法
-    private func preprocessScript(_ script: String) -> String {
+    private static func preprocessScript(_ script: String) -> String {
         var processed = script.trimmingCharacters(in: .whitespacesAndNewlines)
         
         // 如果代码以 . 开头，说明这是链式调用，已经在外部处理成 result.xxx() 的形式
@@ -394,6 +394,19 @@ class JavaScriptEngine {
         if let lastLine = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines),
            !lastLine.isEmpty {
             
+            // 末尾为多行函数调用时，return 应加在函数名之前，而不是右括号之前。
+            if lastLine == ")" || lastLine == ");" {
+                var call = lines
+                for i in lines.indices.dropLast().reversed() {
+                    let line = lines[i].trimmingCharacters(in: .whitespaces)
+                    if line.range(of: #"^(?!(?:if|while|for|switch|catch|return)\()[\w$]+(?:\.[\w$]+)*\($"#, options: .regularExpression) != nil {
+                        call[i] = "return " + line
+                        return call.joined(separator: "\n")
+                    }
+                    if line.hasSuffix(";") || line == "}" || line == ")" { break }
+                }
+                return processed
+            }
             // 如果最后一行不是return语句
             if !lastLine.hasPrefix("return ") && !lastLine.hasPrefix("return;") {
                 // 如果最后一行是表达式（不包含赋值、声明等）
@@ -406,7 +419,6 @@ class JavaScriptEngine {
                     // 在最后一行前添加return
                     let otherLines = lines.dropLast().joined(separator: "\n")
                     processed = otherLines + "\nreturn \(lastLine);"
-                    print("🔧 自动添加: return \(lastLine.prefix(50))...;")
                 }
             }
         }

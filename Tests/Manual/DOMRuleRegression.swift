@@ -54,6 +54,9 @@ func XCTUnwrap<T>(_ value: T?) throws -> T {
     }
     static func main() async throws {
         setbuf(stdout, nil)
+        if let path = ProcessInfo.processInfo.environment["LEGADO_SOURCE_CORPUS"] {
+            try auditSourceCorpus(at: path)
+        }
         let tests = DOMRuleTests()
         try tests.testAttributeSelectorIsNotIndex()
         try tests.testCurrentElementAndRawAttributes()
@@ -71,5 +74,6 @@ func XCTUnwrap<T>(_ value: T?) throws -> T {
         print("PASS: 11 Android DOM compatibility cases")
         try runRSSRegression()
         try await runAdvancedRegression()
+        try await runReaderStabilityRegression()
     }
 }

@@ -42,7 +42,6 @@ class CoverCacheManager {
         }
         
         // 下载封面
-        print("⬇️ [CoverCache] 下载封面: \(coverUrl)")
         guard let url = URL(string: coverUrl) else {
             throw CoverCacheError.invalidURL
         }

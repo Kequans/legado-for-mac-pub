@@ -286,9 +286,7 @@ struct DiscoverView: View {
                 }
                 try BookDAO().save(book)
                 if let chapters = try? await BookSourceEngine.shared.getChapterList(book: book, bookSource: source) {
-                    book.totalChapterNum = chapters.count
-                    try BookDAO().save(book)
-                    try BookChapterDAO().saveAll(chapters)
+                    _ = try BookChapterDAO().replaceDirectory(bookUrl: book.bookUrl, chapters: chapters)
                 }
                 await MainActor.run { results.removeAll { $0.id == result.id } }
             } catch {

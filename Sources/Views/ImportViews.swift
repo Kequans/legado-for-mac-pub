@@ -154,70 +154,40 @@ struct ImportBookSourceView: View {
         isImporting = true
         importResult = nil
         
+        defer { isImporting = false }
+        let data = Data(sourceText.utf8)
         let decoder = JSONDecoder()
-            
-            guard let data = sourceText.data(using: .utf8) else {
-                importResult = "无法转换文本为数据"
-                isImporting = false
-                return
-            }
-            
-            // 先尝试解析为数组
+        do {
+            let sources: [BookSource]
             do {
-                let sources = try decoder.decode([BookSource].self, from: data)
-                let bookSourceDAO = BookSourceDAO()
-                try bookSourceDAO.saveAll(sources)
-                importResult = "成功导入 \(sources.count) 个书源"
-                
-                // 发送导入成功通知
-                NotificationCenter.default.post(name: .bookSourceImported, object: nil)
-                
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    dismiss()
-                }
-                isImporting = false
-                return
-            } catch let arrayError {
-                print("数组解析失败: \(arrayError)")
-                
-                // 再尝试解析为单个对象
-                do {
-                    let source = try decoder.decode(BookSource.self, from: data)
-                    let bookSourceDAO = BookSourceDAO()
-                    try bookSourceDAO.save(source)
-                    importResult = "成功导入 1 个书源"
-                    
-                    // 发送导入成功通知
-                    NotificationCenter.default.post(name: .bookSourceImported, object: nil)
-                    
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        dismiss()
-                    }
-                    isImporting = false
-                    return
-                } catch let objectError {
-                    print("对象解析失败: \(objectError)")
-                    
-                    // 提供详细的错误信息
-                    if let decodingError = objectError as? DecodingError {
-                        switch decodingError {
-                        case .typeMismatch(let type, let context):
-                            importResult = "类型不匹配: \(type), 路径: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))"
-                        case .valueNotFound(let type, let context):
-                            importResult = "缺少必需字段: \(type), 路径: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))"
-                        case .keyNotFound(let key, let context):
-                            importResult = "缺少键: \(key.stringValue), 路径: \(context.codingPath.map { $0.stringValue }.joined(separator: "."))"
-                        case .dataCorrupted(let context):
-                            importResult = "数据损坏: \(context.debugDescription)"
-                        @unknown default:
-                            importResult = "未知解码错误: \(objectError.localizedDescription)"
-                        }
-                    } else {
-                        importResult = "JSON格式不正确: \(objectError.localizedDescription)"
-                    }
-                }
+                sources = try decoder.decode([BookSource].self, from: data)
+            } catch DecodingError.typeMismatch(_, let context) where context.codingPath.isEmpty {
+                // 仅当根节点不是数组时尝试单个对象，不掩盖数组内部或写库错误。
+                sources = [try decoder.decode(BookSource.self, from: data)]
             }
-        isImporting = false
+            try BookSourceDAO().saveAll(sources)
+            importResult = "成功导入 \(Set(sources.map(\.id)).count) 个书源"
+            NotificationCenter.default.post(name: .bookSourceImported, object: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { dismiss() }
+        } catch let error as DecodingError {
+            func path(_ context: DecodingError.Context) -> String {
+                context.codingPath.map { $0.stringValue }.joined(separator: ".")
+            }
+            switch error {
+            case .typeMismatch(let type, let context):
+                importResult = "类型不匹配: \(type)，路径: \(path(context))"
+            case .valueNotFound(let type, let context):
+                importResult = "缺少必需字段: \(type)，路径: \(path(context))"
+            case .keyNotFound(let key, let context):
+                importResult = "缺少键: \(key.stringValue)，路径: \(path(context))"
+            case .dataCorrupted(let context):
+                importResult = "数据损坏: \(context.debugDescription)"
+            @unknown default:
+                importResult = "书源解码失败: \(error.localizedDescription)"
+            }
+        } catch {
+            importResult = "书源保存失败，本次导入未生效：\(error.localizedDescription)"
+        }
     }
 }
 
@@ -393,11 +363,9 @@ struct ImportBookView: View {
                     book.type = .text
                     
                     // 解析章节
-                    let chapters = parseChapters(content: content, bookUrl: bookUrl)
+                    let chapters = TXTImporter.parseChapters(content: content, bookUrl: bookUrl)
                     book.totalChapterNum = chapters.count
-                    if let first = chapters.first {
-                        book.latestChapterTitle = first.title
-                    }
+                    book.latestChapterTitle = chapters.last?.title
                     
                     // 只保存一个规范化源文件，章节正文在打开时按范围读取。
                     FileUtils.clearBookCache(bookUrl: bookUrl)
@@ -487,64 +455,6 @@ struct ImportBookView: View {
         let asciiPrintableRange = text.range(of: "[a-zA-Z0-9]", options: .regularExpression)
         
         return chineseRange != nil || asciiPrintableRange != nil
-    }
-    
-    private func parseChapters(content: String, bookUrl: String) -> [BookChapter] {
-        var chapters: [BookChapter] = []
-        
-        // 简单的正则匹配章节
-        // 匹配 "第x章" 或 "第x节" 等
-        let pattern = "(?m)^\\s*第[0-9一二三四五六七八九十百千]+[章回节卷集部篇].*$"
-        
-        do {
-            let regex = try NSRegularExpression(pattern: pattern, options: [])
-            let nsString = content as NSString
-            let results = regex.matches(in: content, options: [], range: NSRange(location: 0, length: nsString.length))
-            
-            if results.isEmpty {
-                // 如果没有匹配到章节，则作为一整章
-                var chapter = BookChapter(url: "\(bookUrl)_0", title: "全文", bookUrl: bookUrl, index: 0)
-                chapter.start = 0
-                chapter.end = Int64(content.utf8.count)
-                chapters.append(chapter)
-                print("未识别到章节标题，作为单章处理")
-            } else {
-                print("识别到 \(results.count) 个章节标题")
-                var chapterList: [(index: Int, title: String, start: Int, end: Int)] = []
-                
-                // 收集所有章节位置
-                for (idx, result) in results.enumerated() {
-                    let titleRange = result.range
-                    let title = nsString.substring(with: titleRange).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let start = titleRange.location
-                    let end = idx < results.count - 1 ? results[idx + 1].range.location : nsString.length
-                    chapterList.append((index: idx, title: title, start: start, end: end))
-                }
-                
-                // 生成章节对象
-                for (idx, title, start, end) in chapterList {
-                    var chapter = BookChapter(url: "\(bookUrl)_\(idx)", title: title, bookUrl: bookUrl, index: idx)
-                    chapter.start = Int64(utf8Offset(forUTF16Offset: start, in: content))
-                    chapter.end = Int64(utf8Offset(forUTF16Offset: end, in: content))
-                    chapters.append(chapter)
-                }
-            }
-        } catch {
-            print("正则解析失败: \(error)")
-            // 降级为单章
-            var chapter = BookChapter(url: "\(bookUrl)_0", title: "全文", bookUrl: bookUrl, index: 0)
-            chapter.start = 0
-            chapter.end = Int64(content.utf8.count)
-            chapters.append(chapter)
-        }
-        
-        return chapters
-    }
-
-    private func utf8Offset(forUTF16Offset offset: Int, in content: String) -> Int {
-        guard offset > 0 else { return 0 }
-        let stringIndex = String.Index(utf16Offset: offset, in: content)
-        return content[..<stringIndex].utf8.count
     }
 }
 
@@ -661,20 +571,14 @@ struct BookDetailView: View {
                         Button("开始阅读") {
                             // 先保存跳过详情页设置到该书籍
                             if skipDetailNextTime != book.skipDetailPage {
-                                var updatedBook = book
-                                updatedBook.skipDetailPage = skipDetailNextTime
-                                try? BookDAO().save(updatedBook)
+                                try? BookDAO().updateSkipDetail(bookUrl: book.bookUrl, skip: skipDetailNextTime)
                                 print("✅ [\(book.name)] 跳过详情页设置已更新: \(skipDetailNextTime)")
                             }
                             
                             // 从数据库重新加载书籍以获取最新的阅读进度和skipDetailPage设置
                             let bookDAO = BookDAO()
                             do {
-                                if var freshBook = try bookDAO.get(bookUrl: book.bookUrl) {
-                                    // 更新lastCheckTime为当前时间，使其排到书架首位
-                                    freshBook.lastCheckTime = Int64(Date().timeIntervalSince1970)
-                                    try? bookDAO.save(freshBook)
-                                    
+                                if let freshBook = try bookDAO.get(bookUrl: book.bookUrl) {
                                     print("✅ [BookDetailView] 从数据库加载书籍 - durChapterIndex: \(freshBook.durChapterIndex), skipDetailPage: \(freshBook.skipDetailPage)")
                                     AppState.shared.selectedBook = freshBook
                                     AppState.shared.isReading = true
@@ -755,10 +659,19 @@ struct OnlineSearchView: View {
     @State private var searchText = ""
     @State private var searchResults: [SearchBook] = []
     @State private var isSearching = false
-    @State private var hasResults = false // 新增：标记是否有结果
     @State private var selectedSearchBook: SearchBook?
     @State private var errorMessage: String?
-    @State private var showError = false
+    @State private var sourceCount = 0
+    @State private var sourceReports: [SourceReport] = []
+    @State private var showReports = false
+
+    private struct SourceReport: Identifiable {
+        let id: String
+        let name: String
+        let message: String
+        let failed: Bool
+    }
+
     @FocusState private var isSearchFieldFocused: Bool
     @State private var searchTask: Task<Void, Never>? // 搜索任务引用
     
@@ -809,7 +722,7 @@ struct OnlineSearchView: View {
             Divider()
 
             // 搜索结果
-            if !hasResults && isSearching {
+            if searchResults.isEmpty && isSearching {
                 // 初始搜索状态：没有结果且正在搜索
                 ProgressView("搜索中...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -825,7 +738,7 @@ struct OnlineSearchView: View {
                         .padding(.horizontal)
 
                     Button("重新搜索") {
-                        errorMessage = nil
+                        startSearch()
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -841,40 +754,69 @@ struct OnlineSearchView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                // 显示搜索结果（即使搜索还在进行中）
-                VStack(spacing: 0) {
-                    List(searchResults.indices, id: \.self) { index in
-                        SearchResultRow(searchBook: searchResults[index])
-                            .onTapGesture {
-                                selectedSearchBook = searchResults[index]
-                                // 用户点击书籍，停止搜索
+                // 搜索期间不断插入并重排结果，不在 NSTableView 的代理回调中更新行或打开面板。
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(searchResults) { book in
+                            Button {
                                 searchTask?.cancel()
                                 isSearching = false
+                                selectedSearchBook = book
+                            } label: {
+                                SearchResultRow(searchBook: book)
+                                    .padding(.horizontal, 12)
+                                    .contentShape(Rectangle())
                             }
-                    }
-
-                    // 底部加载指示器（搜索进行中）
-                    if isSearching {
-                        HStack {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                            Text("正在搜索更多书源...")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            .buttonStyle(.plain)
+                            Divider()
                         }
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(NSColor.controlBackgroundColor))
                     }
                 }
             }
+
+            if sourceCount > 0 {
+                Divider()
+                HStack {
+                    if isSearching { ProgressView().controlSize(.small) }
+                    Text("已查 \(sourceReports.count)/\(sourceCount) 个书源 · \(sourceReports.filter(\.failed).count) 个失败")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("书源详情") { showReports = true }
+                        .disabled(sourceReports.isEmpty)
+                }
+                .padding(12)
+            }
+        }
+        .sheet(isPresented: $showReports) {
+            VStack {
+                HStack {
+                    Text("书源搜索详情").font(.headline)
+                    Spacer()
+                    Button("关闭") { showReports = false }.keyboardShortcut(.cancelAction)
+                }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(sourceReports) { report in
+                            HStack {
+                                Text(report.name)
+                                Spacer()
+                                Text(report.message)
+                                    .foregroundColor(report.failed ? .orange : .secondary)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            .padding(.vertical, 6)
+                            Divider()
+                        }
+                    }
+                }
+            }
+            .padding()
+            .frame(width: 580, height: 440)
         }
         .frame(width: 700, height: 600)
-        .sheet(item: Binding(
-            get: { selectedSearchBook.map { SearchBookWrapper(searchBook: $0) } },
-            set: { selectedSearchBook = $0?.searchBook }
-        )) { wrapper in
-            SearchBookDetailView(searchBook: wrapper.searchBook)
+        .sheet(item: $selectedSearchBook) { book in
+            SearchBookDetailView(searchBook: book)
         }
         .onAppear {
             isSearchFieldFocused = true
@@ -946,137 +888,55 @@ struct OnlineSearchView: View {
         }
     }
 
+    @MainActor
     private func performSearch() async {
+        guard !Task.isCancelled else { return }
         isSearching = true
-        hasResults = false
+        defer { if !Task.isCancelled { isSearching = false } }
         searchResults = []
+        sourceReports = []
+        sourceCount = 0
         errorMessage = nil
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !keyword.isEmpty else {
-            isSearching = false
-            return
-        }
+        guard !keyword.isEmpty else { return }
 
         do {
-            let bookSourceDAO = BookSourceDAO()
-            let sources = try bookSourceDAO.getEnabled()
-
+            let sources = try BookSourceDAO().getEnabled()
+            sourceCount = sources.count
             guard !sources.isEmpty else {
                 errorMessage = "没有启用的书源，请先导入并启用书源"
-                isSearching = false
                 return
             }
-
-            print("🔍 使用 \(sources.count) 个书源进行搜索")
-            var uniqueBooks: [String: SearchBook] = [:]
-
-            let maxConcurrent = min(6, sources.count)
-            await withTaskGroup(of: (Int, [SearchBook]).self) { group in
-                var nextSourceIndex = 0
-                var activeTasks = 0
-
-                while activeTasks < maxConcurrent, nextSourceIndex < sources.count {
-                    let source = sources[nextSourceIndex]
-                    let sourceIndex = nextSourceIndex
-                    nextSourceIndex += 1
-                    activeTasks += 1
-
-                    group.addTask {
-                        do {
-                            let results = try await BookSourceEngine.shared.search(
-                                keyword: keyword,
-                                bookSource: source
-                            )
-                            print("✅ 书源【\(source.bookSourceName)】找到 \(results.count) 本书")
-                            return (sourceIndex, results)
-                        } catch {
-                            if !Task.isCancelled {
-                                print("❌ 书源【\(source.bookSourceName)】搜索失败: \(error.localizedDescription)")
-                            }
-                            return (sourceIndex, [])
+            var scores: [UUID: Int] = [:]
+            await BookSourceEngine.shared.searchAll(keyword: keyword, sources: sources) { source, result in
+                guard !Task.isCancelled else { return }
+                let message: String
+                let failed: Bool
+                switch result {
+                case .success(let books):
+                    failed = false
+                    message = books.isEmpty ? "未匹配到书目" : "\(books.count) 本" + (books.first?.fromStaticResponse == true ? "（静态响应）" : "")
+                    if !books.isEmpty {
+                        for book in books { scores[book.id] = calculateMatchScore(book: book, keyword: keyword) }
+                        searchResults = (searchResults + books).sorted {
+                            scores[$0.id, default: 0] > scores[$1.id, default: 0]
                         }
                     }
+                case .failure(let error):
+                    failed = true
+                    message = error.localizedDescription
                 }
-
-                while activeTasks > 0 {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        break
-                    }
-                    guard let (_, results) = await group.next() else { break }
-                    activeTasks -= 1
-
-                    var newBooks: [SearchBook] = []
-                    for book in results {
-                        let key = "\(book.name)_\(book.author)"
-                        if uniqueBooks[key] == nil {
-                            uniqueBooks[key] = book
-                            newBooks.append(book)
-                        }
-                    }
-
-                    if !newBooks.isEmpty {
-                        await MainActor.run {
-                            searchResults.append(contentsOf: newBooks)
-                            hasResults = true
-                            searchResults.sort { book1, book2 in
-                                calculateMatchScore(book: book1, keyword: keyword) >
-                                calculateMatchScore(book: book2, keyword: keyword)
-                            }
-                        }
-                    }
-
-                    if nextSourceIndex < sources.count && !Task.isCancelled {
-                        let source = sources[nextSourceIndex]
-                        let sourceIndex = nextSourceIndex
-                        nextSourceIndex += 1
-                        activeTasks += 1
-
-                        group.addTask {
-                            do {
-                                let results = try await BookSourceEngine.shared.search(
-                                    keyword: keyword,
-                                    bookSource: source
-                                )
-                                print("✅ 书源【\(source.bookSourceName)】找到 \(results.count) 本书")
-                                return (sourceIndex, results)
-                            } catch {
-                                if !Task.isCancelled {
-                                    print("❌ 书源【\(source.bookSourceName)】搜索失败: \(error.localizedDescription)")
-                                }
-                                return (sourceIndex, [])
-                            }
-                        }
-                    }
-                }
-
-                group.cancelAll()
+                sourceReports.append(SourceReport(id: source.bookSourceUrl, name: source.bookSourceName,
+                                                  message: message, failed: failed))
             }
-
-            guard !Task.isCancelled else {
-                isSearching = false
-                return
-            }
-
-            print("🎉 搜索完成，共找到 \(searchResults.count) 本不重复的书")
-
+            guard !Task.isCancelled else { return }
             if searchResults.isEmpty {
-                errorMessage = "未找到相关书籍"
+                errorMessage = sourceReports.allSatisfy(\.failed) ? "所有书源搜索失败，请查看书源详情" : "未找到相关书籍"
             }
         } catch {
             errorMessage = "搜索失败: \(error.localizedDescription)"
-            print("搜索失败: \(error)")
         }
-        
-        isSearching = false
     }
-}
-
-// MARK: - SearchBook Wrapper (for Identifiable)
-struct SearchBookWrapper: Identifiable {
-    let id = UUID()
-    let searchBook: SearchBook
 }
 
 // MARK: - 搜索书籍详情视图
@@ -1230,7 +1090,6 @@ struct SearchBookDetailView: View {
             }
             
             // 使用 BookSourceEngine 获取完整的书籍信息
-            print("📖 开始获取书籍详情: \(searchBook.bookUrl)")
             let engine = BookSourceEngine.shared
             var book = try await engine.getBookInfo(bookUrl: searchBook.bookUrl, bookSource: bookSource, variable: searchBook.variable)
 
@@ -1239,9 +1098,7 @@ struct SearchBookDetailView: View {
             guard !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw BookSourceError.parseError
             }
-            
-            print("📖 书籍详情获取完成, tocUrl: \(book.tocUrl)")
-            
+
             // 保存到书架
             let bookDAO = BookDAO()
             try bookDAO.save(book)
@@ -1255,7 +1112,6 @@ struct SearchBookDetailView: View {
             }
         } catch {
             addResult = "加入失败: \(error.localizedDescription)"
-            print("❌ 加入书架失败: \(error)")
         }
         
         isAddingToShelf = false

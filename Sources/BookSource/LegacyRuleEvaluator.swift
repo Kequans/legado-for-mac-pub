@@ -131,9 +131,16 @@ final class LegacyRuleEvaluator {
                     String(spec.selector.dropFirst(5))
                 )
             } else if spec.selector.lowercased().hasPrefix("class.") {
-                selected = try root.getElementsByClass(
-                    String(spec.selector.dropFirst(6))
-                )
+                let names = spec.selector.dropFirst(6).split(whereSeparator: \.isWhitespace).map(String.init)
+                guard let first = names.first else { continue }
+                let matches = try root.getElementsByClass(first).array()
+                // class.a b 指同一节点包含两个类；先过滤再按父节点应用索引。
+                let filtered = names.count == 1 ? matches : try matches.filter { element in
+                    let classes = try element.attr("class").split(whereSeparator: \.isWhitespace)
+                    return names.dropFirst().allSatisfy { classes.contains(Substring($0)) }
+                }
+                candidates.append(contentsOf: applyIndex(filtered, spec))
+                continue
             } else if spec.selector.lowercased().hasPrefix("tag.") {
                 selected = try root.getElementsByTag(
                     String(spec.selector.dropFirst(4))
