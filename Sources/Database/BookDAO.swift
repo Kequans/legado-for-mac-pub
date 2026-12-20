@@ -24,9 +24,9 @@ class BookDAO {
                 kind, customTag, coverUrl, customCoverUrl, localCoverPath, intro, customIntro,
                 type, "group", latestChapterTitle, latestChapterTime,
                 lastCheckTime, lastCheckCount, totalChapterNum,
-                durChapterTitle, durChapterIndex, durChapterPos, durChapterTime,
+                durChapterTitle, durChapterIndex, durChapterPos, durChapterTime, readingAnchor,
                 wordCount, canUpdate, "order", originOrder, variable, skipDetailPage
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(bookUrl) DO UPDATE SET
                 tocUrl = excluded.tocUrl, origin = excluded.origin, originName = excluded.originName,
                 name = excluded.name, author = excluded.author, kind = excluded.kind,
@@ -38,6 +38,7 @@ class BookDAO {
                 lastCheckCount = excluded.lastCheckCount, totalChapterNum = excluded.totalChapterNum,
                 durChapterTitle = excluded.durChapterTitle, durChapterIndex = excluded.durChapterIndex,
                 durChapterPos = excluded.durChapterPos, durChapterTime = excluded.durChapterTime,
+                readingAnchor = excluded.readingAnchor,
                 wordCount = excluded.wordCount, canUpdate = excluded.canUpdate,
                 "order" = excluded."order", originOrder = excluded.originOrder,
                 variable = excluded.variable, skipDetailPage = excluded.skipDetailPage
@@ -47,22 +48,22 @@ class BookDAO {
             book.intro, book.customIntro, book.type.rawValue, book.group,
             book.latestChapterTitle, book.latestChapterTime, book.lastCheckTime,
             book.lastCheckCount, book.totalChapterNum, book.durChapterTitle,
-            book.durChapterIndex, book.durChapterPos, book.durChapterTime, book.wordCount,
+            book.durChapterIndex, book.durChapterPos, book.durChapterTime, book.readingAnchor, book.wordCount,
             book.canUpdate, book.order, book.originOrder, book.variable, book.skipDetailPage
         ])
     }
 
     /// 不做 UPSERT：旧窗口不得把已删除的书重新插入或覆盖其他元数据。
     @discardableResult
-    func updateProgress(chapter: BookChapter, position: Int, time: Int64) throws -> Bool {
+    func updateProgress(chapter: BookChapter, position: Int, time: Int64, anchor: String? = nil) throws -> Bool {
         guard let db else { throw DatabaseError.notInitialized }
         return try db.write { db in
             try db.execute(sql: """
-                UPDATE books SET durChapterIndex = ?, durChapterTitle = ?, durChapterPos = ?, durChapterTime = ?
+                UPDATE books SET durChapterIndex = ?, durChapterTitle = ?, durChapterPos = ?, durChapterTime = ?, readingAnchor = ?
                 WHERE bookUrl = ? AND EXISTS (
                     SELECT 1 FROM book_chapters WHERE bookUrl = ? AND url = ? AND "index" = ?
                 )
-                """, arguments: [chapter.index, chapter.title, position, time, chapter.bookUrl,
+                """, arguments: [chapter.index, chapter.title, position, time, anchor, chapter.bookUrl,
                                   chapter.bookUrl, chapter.url, chapter.index])
             return db.changesCount > 0
         }
@@ -150,6 +151,7 @@ extension Book: FetchableRecord, PersistableRecord {
         self.totalChapterNum = row["totalChapterNum"]
         self.durChapterTitle = row["durChapterTitle"]
         self.durChapterIndex = row["durChapterIndex"]
+        self.readingAnchor = row["readingAnchor"]
         self.durChapterPos = row["durChapterPos"]
         self.durChapterTime = row["durChapterTime"]
         self.wordCount = row["wordCount"]
@@ -183,6 +185,7 @@ extension Book: FetchableRecord, PersistableRecord {
         container["totalChapterNum"] = totalChapterNum
         container["durChapterTitle"] = durChapterTitle
         container["durChapterIndex"] = durChapterIndex
+        container["readingAnchor"] = readingAnchor
         container["durChapterPos"] = durChapterPos
         container["durChapterTime"] = durChapterTime
         container["wordCount"] = wordCount

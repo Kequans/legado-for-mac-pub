@@ -26,6 +26,9 @@ final class RuleFixtureProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         switch path {
+        case "/pipeline":
+            check(request.value(forHTTPHeaderField: "X-Calls") == "1", "dynamic header evaluated once")
+            reply("<div class='hit' data-active='0'>忽略</div><div class='hit' data-active='1'><a href='/books/17'>甲</a></div>", final: request.url!.absoluteString)
         case "/search":
             reply("<div class='book'><a href='info'>测试书</a></div>", final: "https://fixture.test/mirror/book/")
         case "/mobile":
@@ -54,6 +57,10 @@ final class RuleFixtureProtocol: URLProtocol, @unchecked Sendable {
             reply("[序章]<p>开篇</p>", final: request.url!.absoluteString)
         case "/class-list":
             reply("<ul class='cards'><li>排除</li></ul><ul class='extra cards grid'><li><a href='one'>保留</a></li></ul>", final: request.url!.absoluteString)
+        case "/alternate":
+            reply("<h1>甲</h1><a class='toc' href='/alternate-directory'>目录</a>", final: request.url!.absoluteString)
+        case "/alternate-directory":
+            reply("<a href='/intro'>引言</a><a href='/first'>第一章</a><a href='/content'>第12章：归来</a>", final: request.url!.absoluteString)
         case "/info":
             reply("<h1>测试书</h1><a class='toc' href='toc/'>目录</a>", final: "https://fixture.test/mirror/book/info")
         case "/toc":
@@ -154,6 +161,7 @@ func runAdvancedRegression() async throws {
     defer { session.invalidateAndCancel() }
     let network = NetworkManager(session: session)
     let engine = BookSourceEngine(network: network)
+    try await runPipelineRegression(engine)
     try await runSearchRegression(engine)
     try await runCorpusRuleRegression(engine)
     try await runFieldScriptRegression(engine, network: network)
@@ -168,7 +176,8 @@ func runAdvancedRegression() async throws {
     let book = try await engine.getBookInfo(bookUrl: "https://fixture.test/info", bookSource: source)
     check(book.bookUrl == "https://fixture.test/info" && book.tocUrl == "https://fixture.test/mirror/book/toc/", "detail identity and base")
     var tocBook = book
-    tocBook.tocUrl = "https://fixture.test/toc"
+    tocBook.readingAnchor = "quote-v1:仅限本地"
+    tocBook.tocUrl = "@js:book.readingAnchor === undefined ? 'https://fixture.test/toc' : 'https://fixture.test/unexpected'"
     let chapters = try await engine.getChapterList(book: tocBook, bookSource: source)
     check(chapters.map(\.title) == ["一", "二", "三"], "multi-page directory dedup")
     let content = try await engine.getChapterContent(chapter: BookChapter(url: "https://fixture.test/content", title: "正文", bookUrl: book.bookUrl, index: 0), bookSource: source)

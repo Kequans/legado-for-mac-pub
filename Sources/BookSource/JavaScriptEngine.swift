@@ -1,6 +1,7 @@
 import Foundation
 import JavaScriptCore
 import CryptoKit
+import SwiftSoup
 
 /// JavaScript执行引擎，用于支持书源中的JS规则
 class JavaScriptEngine {
@@ -28,7 +29,7 @@ class JavaScriptEngine {
     }
     private var bindings: [String: Any] = [:]
     private var network: NetworkManager = .shared
-    private var requestHeaders: [String: String] = [:]
+    var requestHeaders: [String: String] = [:]
     
     // 仅本次解析操作忽略源站的自动 Cookie；脚本无权删除全局存储。
     private var cookieFreeHost: String?
@@ -38,6 +39,7 @@ class JavaScriptEngine {
         return url.host?.lowercased() == cookieFreeHost
     }
 
+    let dom = ScriptDOM()
     private var loadedLibrary: String?
     private var context: JSContext
     private var cache: [String: String] = [:] // 全局缓存，用于java.put/get
@@ -66,8 +68,10 @@ class JavaScriptEngine {
         // java对象命名空间
         context.evaluateScript("""
         var java = {
+            // 与原版一样返回参数，不把书源的请求或响应写入日志。
+            log: function(value) { return value; },
             ajax: function(url) {
-                return _fetch(url);
+                return _fetch(Array.isArray(url) ? url[0] : url).body();
             },
             ajaxAll: function(urls) {
                 return _fetchAll(urls);
@@ -117,8 +121,9 @@ class JavaScriptEngine {
         }
         context.setObject(md5, forKeyedSubscript: "md5" as NSString)
 
-        // Android Legado exposes these helpers through java as well as globally.
+        // Android ajax 返回字符串，局部上下文保留旧 Mac 脚本使用的 .body()。
         context.evaluateScript("""
+        Object.defineProperty(String.prototype, 'body', {value: function(){return this.toString()}});
         java.md5Encode = md5;
         java.md5Encode16 = function(value) { return md5(value).substring(8, 24); };
         java.base64Encode = base64Encode;
@@ -200,9 +205,15 @@ class JavaScriptEngine {
         context.setObject(removeCache, forKeyedSubscript: "_removeCache" as NSString)
     }
     
-    // 解析 JS 返回的 JSON 字符串时也必须使用当前操作的虚拟机。
-    func makeArray(_ rows: [[String: Any]]) -> JSValue {
-        JSValue(object: rows, in: context)
+    func preUpdate(_ script: String, baseURL: String, jsLib: String?) throws -> String? {
+        _ = try evaluate(script, variables: ["baseUrl": baseURL], jsLib: jsLib)
+        guard let value = context.objectForKeyedSubscript("book")?.forProperty("tocUrl"),
+              value.isString, let url = value.toString(), !url.isEmpty else { return nil }
+        if var book = bindings["book"] as? [String: Any] {
+            book["tocUrl"] = url
+            bindings["book"] = book
+        }
+        return url
     }
 
     private func makeResponse(_ text: String) -> JSValue {
@@ -254,7 +265,7 @@ class JavaScriptEngine {
     ///   - variables: 注入的变量（如baseUrl, result等）
     ///   - jsLib: 书源自定义JS库代码
     /// - Returns: 执行结果
-    func evaluate(_ script: String, variables: [String: Any] = [:], jsLib: String? = nil) throws -> JSValue {
+    func evaluate(_ script: String, variables: [String: Any] = [:], jsLib: String? = nil, elements: [Element]? = nil) throws -> JSValue {
         try Task.checkCancellation()
         if script.contains("JavaImporter") || script.contains("Packages.") || script.contains("importClass(") {
             throw BookSourceError.unsupportedJavaScriptInRule
@@ -276,7 +287,8 @@ class JavaScriptEngine {
         }
         
         // 将variables存储到_currentVariables，供java.get()访问
-        let varsObject = localContext.objectForKeyedSubscript("Object").invokeMethod("create", withArguments: [NSNull()])!
+        guard let varsObject = localContext.objectForKeyedSubscript("Object")?.invokeMethod("create", withArguments: [NSNull()]),
+              varsObject.isObject else { throw JavaScriptError.evaluationFailed }
         for (key, value) in variables {
             varsObject.setObject(value, forKeyedSubscript: key as NSString)
         }
@@ -284,35 +296,35 @@ class JavaScriptEngine {
 
         // 注入变量
         for (key, value) in variables {
-            if key == "result" {
-                // 特殊处理result变量，添加toArray()方法支持（兼容Android阅读App）
-                if let arrayValue = value as? [[String: Any]] {
-                    // 将Swift数组转换为JSValue
-                    let jsArray = JSValue(object: arrayValue, in: localContext)!
-
-                    // 添加toArray()方法，返回自身
-                    let toArrayFunc: @convention(block) () -> JSValue = {
-                        return jsArray
-                    }
-                    jsArray.setObject(toArrayFunc, forKeyedSubscript: "toArray" as NSString)
-
-                    localContext.setObject(jsArray, forKeyedSubscript: key as NSString)
-                } else {
-                    localContext.setObject(value, forKeyedSubscript: key as NSString)
-                }
-            } else {
-                localContext.setObject(value, forKeyedSubscript: key as NSString)
-            }
+            localContext.setObject(value, forKeyedSubscript: key as NSString)
         }
-        
+        // 不用持有 JSValue 的 Swift 闭包，避免形成 JSContext 引用环。
+        if variables["result"] is [Any] {
+            localContext.evaluateScript("""
+                Object.defineProperties(result, {
+                    toArray: {value: function(){return this.slice()}},
+                    first: {value: function(){return this[0]}},
+                    last: {value: function(){return this[this.length-1]}},
+                    size: {value: function(){return this.length}},
+                    get: {value: function(i){return this[i]}}
+                });
+                """)
+        }
+        if variables["book"] != nil {
+            localContext.evaluateScript("book.putVariable = java.put; book.getVariable = java.get;")
+        }
+
         // java.getString/getStringList 是针对当前规则内容取值，不是 java.get 的别名。
         let input: String
-        if let text = variables["result"] as? String { input = text }
+        if let text = variables["src"] as? String ?? variables["result"] as? String { input = text }
         else if let object = variables["result"], JSONSerialization.isValidJSONObject(object),
                 let data = try? JSONSerialization.data(withJSONObject: object) {
             input = String(data: data, encoding: .utf8) ?? ""
         } else { input = "" }
         let baseURL = variables["baseUrl"] as? String ?? ""
+        if dom.installed || elements != nil || script.contains("getElement") || jsLib?.contains("getElement") == true {
+            dom.install(in: localContext, html: variables["html"] as? String ?? input, baseURL: baseURL, elements: elements)
+        }
         let getString: @convention(block) (String) -> String = { rule in
             if input.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") || input.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[") {
                 return (try? LegadoRuleParser.jsonValue(from: input, rule: rule)) ?? ""
@@ -331,11 +343,21 @@ class JavaScriptEngine {
         defer {
             let undefined = JSValue(undefinedIn: localContext)
             localContext.setObject(undefined, forKeyedSubscript: "_currentVariables" as NSString)
+            localContext.setObject(undefined, forKeyedSubscript: "__legadoScript" as NSString)
             if variables["__legadoFields"] != nil {
                 localContext.setObject(undefined, forKeyedSubscript: "__legadoFields" as NSString)
             }
         }
-        let result = localContext.evaluateScript(Self.wrappedScript(script))
+        // 让 JS 引擎处理语句完成值。显式顶层 return 只在语法预检后选用函数体，绝不重试运行过的脚本。
+        let code = Self.scriptBody(script)
+        let result: JSValue?
+        if code.contains("return") && !isScript(code) {
+            result = localContext.evaluateScript(Self.wrappedScript(script))
+        } else {
+            // 直接 eval 在独立函数作用域执行书源代码，变量、响应值不拼入代码。
+            localContext.setObject(code, forKeyedSubscript: "__legadoScript" as NSString)
+            result = localContext.evaluateScript("(function(){return eval(__legadoScript)})()")
+        }
         try Task.checkCancellation()
         if let exception = localContext.exception {
             throw JavaScriptError.scriptException(Self.diagnostic(exception))
@@ -358,77 +380,27 @@ class JavaScriptEngine {
         return "脚本运行失败"
     }
 
-    /// 仅生成代码，供运行时与离线纯语法检查共用。
-    static func wrappedScript(_ script: String) -> String {
-        "(function() {\n" + preprocessScript(script) + "\n})()"
+    private func isScript(_ code: String) -> Bool {
+        let text = JSStringCreateWithCFString(code as CFString)
+        defer { JSStringRelease(text) }
+        return JSCheckScriptSyntax(context.jsGlobalContextRef, text, nil, 1, nil)
     }
 
-    /// 预处理JavaScript代码，转换ES6+语法
-    private static func preprocessScript(_ script: String) -> String {
-        var processed = script.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        // 如果代码以 . 开头，说明这是链式调用，已经在外部处理成 result.xxx() 的形式
-        // 不应该再添加 return
-        let isChainCall = processed.hasPrefix(".")
-        
-        // 1. 处理指数运算符 ** -> Math.pow()
-        // 例如: 2**3 -> Math.pow(2,3)
-        let expPattern = #"(\w+|\d+)\s*\*\*\s*(\w+|\d+)"#
-        if let regex = try? NSRegularExpression(pattern: expPattern, options: []) {
-            let range = NSRange(processed.startIndex..., in: processed)
-            processed = regex.stringByReplacingMatches(
-                in: processed,
-                options: [],
-                range: range,
-                withTemplate: "Math.pow($1,$2)"
-            )
-        }
-        
-        // 如果是链式调用，直接返回，不添加 return
-        if isChainCall {
-            return processed
-        }
-        
-        // 2. 检查最后一行并自动添加return
-        let lines = processed.components(separatedBy: .newlines)
-        if let lastLine = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !lastLine.isEmpty {
-            
-            // 末尾为多行函数调用时，return 应加在函数名之前，而不是右括号之前。
-            if lastLine == ")" || lastLine == ");" {
-                var call = lines
-                for i in lines.indices.dropLast().reversed() {
-                    let line = lines[i].trimmingCharacters(in: .whitespaces)
-                    if line.range(of: #"^(?!(?:if|while|for|switch|catch|return)\()[\w$]+(?:\.[\w$]+)*\($"#, options: .regularExpression) != nil {
-                        call[i] = "return " + line
-                        return call.joined(separator: "\n")
-                    }
-                    if line.hasSuffix(";") || line == "}" || line == ")" { break }
-                }
-                return processed
-            }
-            // 如果最后一行不是return语句
-            if !lastLine.hasPrefix("return ") && !lastLine.hasPrefix("return;") {
-                // 如果最后一行是表达式（不包含赋值、声明等）
-                if !lastLine.contains("let ") && 
-                   !lastLine.contains("var ") && 
-                   !lastLine.contains("const ") &&
-                   !lastLine.contains("function ") &&
-                   !lastLine.hasPrefix("//") &&
-                   !lastLine.hasPrefix("}") {
-                    // 在最后一行前添加return
-                    let otherLines = lines.dropLast().joined(separator: "\n")
-                    processed = otherLines + "\nreturn \(lastLine);"
-                }
-            }
-        }
-        
-        return processed
+    static func wrappedScript(_ script: String) -> String {
+        "(function() {\n" + scriptBody(script) + "\n})()"
     }
-    
+
+    private static func scriptBody(_ script: String) -> String {
+        let text = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(".") { return "result" + text }
+        if text.hasPrefix("{"), text.hasSuffix("}") { return "(" + text + ")" }
+        return text
+    }
+
     /// 执行JavaScript规则并返回字符串结果
     func evaluateRule(_ rule: String, variables: [String: Any] = [:], jsLib: String? = nil) throws -> String {
         let result = try evaluate(rule, variables: variables, jsLib: jsLib)
+        if result.isNull || result.isUndefined { return "" }
         
         // 转换为字符串
         if result.isString {
@@ -443,25 +415,6 @@ class JavaScriptEngine {
         }
         
         return result.toString()
-    }
-    
-    /// 执行JavaScript规则并返回数组结果
-    func evaluateRuleForArray(_ rule: String, variables: [String: Any] = [:], jsLib: String? = nil) throws -> [String] {
-        let result = try evaluate(rule, variables: variables, jsLib: jsLib)
-        
-        if result.isArray {
-            var array: [String] = []
-            let length = result.forProperty("length").toInt32()
-            for i in 0..<length {
-                if let item = result.atIndex(Int(i)) {
-                    array.append(item.toString())
-                }
-            }
-            return array
-        }
-        
-        // 如果不是数组，返回单个元素的数组
-        return [result.toString()]
     }
     
     /// 解析并执行JS规则

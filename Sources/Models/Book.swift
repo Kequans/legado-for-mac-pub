@@ -34,6 +34,7 @@ struct Book: Identifiable, Codable, Hashable {
     var durChapterTitle: String?           // 当前章节标题
     var durChapterIndex: Int = 0           // 当前章节索引
     var durChapterPos: Int = 0             // 当前阅读位置
+    var readingAnchor: String?             // 可选的版本化章内定位信息，旧书仍使用万分比
     var durChapterTime: Int64 = 0          // 当前章节时间
     
     // 其他配置

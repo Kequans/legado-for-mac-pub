@@ -11,9 +11,33 @@ struct ReleaseNote: Identifiable {
 }
 
 enum AppReleaseInfo {
-    static let currentVersion = "2.0.11"
+    static let currentVersion = "2.0.13"
 
     static let notes: [ReleaseNote] = [
+        ReleaseNote(
+            version: "2.0.13",
+            date: "2026-12-13",
+            title: "复杂书源的多段规则解析",
+            summary: "搜索、发现、详情、目录和正文使用同一条规则链，选择器和脚本可以依次处理上一步的结果。",
+            changes: [
+                "支持在多段脚本间传递 DOM 列表、JSON 对象和数组；补充只读节点查询、章节标题及动态正则模板。",
+                "请求支持分段脚本、页码候选、请求头与嵌套 JSON 正文模板。脚本出错不再重跑。",
+                "手动刷新目录支持预处理，章节去重排序后再格式化章名，正文在分页合并后执行整章替换。",
+                "仍不支持依赖 Android Java 类、动态 WebView 或登录交互的书源。"
+            ]
+        ),
+        ReleaseNote(
+            version: "2.0.12",
+            date: "2026-12-13",
+            title: "换源章节匹配与跨端续读",
+            summary: "换源时先检查目录和正文，按章节标题与章号找回进度。修复 Android 书架导入后阅读位置和时间不准确的问题。",
+            changes: [
+                "换源支持中文、阿拉伯及全角章号。匹配失败时按目录序号打开并提示核对。",
+                "新源正文不可读、操作取消或写入失败时保留原书。只有一个其他可用书源时也能搜索换源。",
+                "识别 Android 书籍类型标记和毫秒时间，字符偏移在取得正文后换算，不再直接当作滚动比例。",
+                "续读、刷新和换源尝试用短文本片段定位；匹配不唯一时使用原比例。保留旧书架和书签。"
+            ]
+        ),
         ReleaseNote(
             version: "2.0.11",
             date: "2026-12-12",

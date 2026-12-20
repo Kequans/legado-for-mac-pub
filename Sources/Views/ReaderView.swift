@@ -1069,6 +1069,7 @@ struct SourceSwitcherView: View {
     @State private var isSearching = false
     @State private var errorMessage: String?
     @State private var isRefreshing = false  // 是否正在刷新当前书源
+    @State private var switchTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>?  // 搜索任务
 
     var body: some View {
@@ -1082,6 +1083,7 @@ struct SourceSwitcherView: View {
                 Button("取消") {
                     // 取消搜索任务
                     searchTask?.cancel()
+                    switchTask?.cancel()
                     dismiss()
                 }
             }
@@ -1103,7 +1105,7 @@ struct SourceSwitcherView: View {
                         Label("刷新本书源", systemImage: "arrow.clockwise")
                             .font(.caption)
                     }
-                    .disabled(isRefreshing || isSearching)
+                    .disabled(isRefreshing || switchTask != nil)
                 }
                 .padding(.horizontal)
 
@@ -1136,7 +1138,10 @@ struct SourceSwitcherView: View {
             Divider()
 
             // 搜索结果
-            if isSearching && searchResults.isEmpty {
+            if switchTask != nil {
+                ProgressView("正在检查新书源的目录和正文…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isSearching && searchResults.isEmpty {
                 ProgressView("正在搜索其他书源...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = errorMessage {
@@ -1148,6 +1153,9 @@ struct SourceSwitcherView: View {
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
+                    if !searchResults.isEmpty {
+                        Button("返回候选书源") { errorMessage = nil }
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if searchResults.isEmpty && !isSearching {
@@ -1165,11 +1173,12 @@ struct SourceSwitcherView: View {
                         VStack(spacing: 8) {
                             ForEach(searchResults) { result in
                                 SourceResultRow(searchBook: result, currentSource: book.origin) {
+                                    guard switchTask == nil, !isRefreshing else { return }
                                     searchTask?.cancel()
-                                    Task {
-                                        await switchToSource(result)
-                                    }
+                                    isSearching = false
+                                    switchTask = Task { await switchToSource(result) }
                                 }
+                                .disabled(isRefreshing)
                             }
                         }
                         .padding()
@@ -1201,6 +1210,7 @@ struct SourceSwitcherView: View {
         .onDisappear {
             // 关闭对话框时取消搜索
             searchTask?.cancel()
+            switchTask?.cancel()
         }
     }
     
@@ -1220,7 +1230,8 @@ struct SourceSwitcherView: View {
             let bookSourceDAO = BookSourceDAO()
             let sources = try bookSourceDAO.getEnabled()
 
-            guard sources.count > 1 else {
+            let otherSources = sources.filter { $0.bookSourceUrl != book.origin }
+            guard !otherSources.isEmpty else {
                 errorMessage = "没有其他可用书源"
                 isSearching = false
                 return
@@ -1228,13 +1239,12 @@ struct SourceSwitcherView: View {
 
             print("🔍 开始搜索其他书源，书名: \(book.name)")
 
-            let otherSources = sources.filter { $0.bookSourceUrl != book.origin }
             await BookSourceEngine.shared.searchAll(keyword: keyword, sources: otherSources) { source, result in
                 guard !Task.isCancelled else { return }
                 switch result {
                 case .success(let books):
                     let matches = books.filter {
-                        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == keyword.lowercased()
+                        $0.bookUrl != book.bookUrl && $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == keyword.lowercased()
                     }
                     if !matches.isEmpty {
                         searchResults.append(contentsOf: matches)
@@ -1301,52 +1311,14 @@ struct SourceSwitcherView: View {
     }
 
     private func switchToSource(_ newSource: SearchBook) async {
-        isSearching = true
-        
+        defer { switchTask = nil }
         do {
-            // 获取新书源的完整信息
-            let bookSourceDAO = BookSourceDAO()
-            guard let bookSource = try bookSourceDAO.get(bookSourceUrl: newSource.bookSourceUrl) else {
-                errorMessage = "找不到对应的书源"
-                isSearching = false
-                return
-            }
-            
-            // 获取书籍详情
-            let engine = BookSourceEngine.shared
-            var newBook = try await engine.getBookInfo(bookUrl: newSource.bookUrl, bookSource: bookSource, variable: newSource.variable)
-            engine.mergeSearchResult(newSource, into: &newBook, bookSource: bookSource)
-
-            guard !newBook.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw BookSourceError.parseError
-            }
-            
-            // 保留原有的阅读进度
-            guard !viewModel.isClosed else { return }
-            viewModel.saveProgress()
-            newBook.durChapterIndex = viewModel.currentChapterIndex
-            newBook.durChapterTitle = viewModel.currentChapter?.title
-            newBook.durChapterPos = viewModel.book.durChapterPos
-            newBook.durChapterTime = viewModel.book.durChapterTime
-            
-            // 更新书籍信息
-            let bookDAO = BookDAO()
-            try bookDAO.save(newBook)
-            
-            // 重新加载章节
-            await viewModel.reloadWithNewSource(newBook)
-            
-            print("✅ 成功切换到书源: \(newSource.bookSourceName)")
-            
-            await MainActor.run {
-                dismiss()
-            }
+            try await viewModel.switchSource(to: newSource)
+            dismiss()
         } catch {
-            errorMessage = "换源失败: \(error.localizedDescription)"
-            print("❌ 换源失败: \(error)")
+            guard !Task.isCancelled else { return }
+            errorMessage = "换源失败，已保留原书：\(error.localizedDescription)"
         }
-        
-        isSearching = false
     }
 }
 

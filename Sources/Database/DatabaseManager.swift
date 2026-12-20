@@ -66,6 +66,7 @@ class DatabaseManager {
                 t.column("durChapterTitle", .text)
                 t.column("durChapterIndex", .integer).notNull().defaults(to: 0)
                 t.column("durChapterPos", .integer).notNull().defaults(to: 0)
+                t.column("readingAnchor", .text)
                 t.column("durChapterTime", .integer).notNull().defaults(to: 0)
                 t.column("wordCount", .text)
                 t.column("canUpdate", .boolean).notNull().defaults(to: true)
@@ -244,6 +245,9 @@ class DatabaseManager {
                     """)
             }
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS chapters_by_index ON book_chapters(bookUrl, \"index\")")
+            if try !db.columns(in: "books").contains(where: { $0.name == "readingAnchor" }) {
+                try db.execute(sql: "ALTER TABLE books ADD COLUMN readingAnchor TEXT")
+            }
             // 检查并添加skipDetailPage列（如果不存在）
             if try !db.columns(in: "books").contains(where: { $0.name == "skipDetailPage" }) {
                 try db.execute(sql: """

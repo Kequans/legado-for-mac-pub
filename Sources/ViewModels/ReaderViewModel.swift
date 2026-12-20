@@ -73,6 +73,7 @@ class ReaderViewModel: ObservableObject {
     @Published private(set) var book: Book
     private(set) var isClosed = false
     private var position = 0
+    private var pendingAnchor: String?
     private var needsRestore = false
     private var progressChanged = false
     private var progressTask: Task<Void, Never>?
@@ -110,7 +111,7 @@ class ReaderViewModel: ObservableObject {
             guard await loadChaptersFromNetwork() else { return }
         }
         guard !chapters.isEmpty else { content = "暂无章节"; return }
-        await loadChapter(at: min(currentChapterIndex, chapters.count - 1), position: book.durChapterPos)
+        await loadChapter(at: min(currentChapterIndex, chapters.count - 1))
     }
 
     @discardableResult
@@ -121,7 +122,7 @@ class ReaderViewModel: ObservableObject {
         let snapshot = book
         do {
             guard let source = try bookSourceDAO.get(bookSourceUrl: snapshot.origin) else { throw BookSourceError.noRule }
-            let fetched = try await engine.getChapterList(book: snapshot, bookSource: source)
+            let fetched = try await engine.getChapterList(book: snapshot, bookSource: source, refresh: !chapters.isEmpty)
             guard requestID == chapterRequestID, !Task.isCancelled else { return false }
             saveProgress()
             let updated = try bookChapterDAO.replaceDirectory(bookUrl: snapshot.bookUrl, chapters: fetched)
@@ -141,6 +142,7 @@ class ReaderViewModel: ObservableObject {
     func loadChapter(at index: Int, position requested: Int? = nil) async {
         guard !isClosed, chapters.indices.contains(index) else { return }
         let resumingAfterFailure = displayID == nil && index == book.durChapterIndex
+        pendingAnchor = requested == nil && resumingAfterFailure ? book.readingAnchor : nil
         let start = requested ?? (resumingAfterFailure ? book.durChapterPos : (index == currentChapterIndex ? position : 0))
         saveProgress()
         readingSince = nil
@@ -171,7 +173,15 @@ class ReaderViewModel: ObservableObject {
     }
 
     private func display(_ raw: String) {
-        content = applyReplaceRules(to: raw)
+        let anchor = displayID == nil ? pendingAnchor : ReadingAnchor.capture(in: content, position: position)
+        pendingAnchor = nil
+        let rendered = applyReplaceRules(to: raw)
+        position = ReadingAnchor.resolve(anchor, in: rendered, fallback: position)
+        showRenderedContent(rendered)
+    }
+
+    private func showRenderedContent(_ rendered: String) {
+        content = rendered
         needsRestore = true
         displayID = UUID()
         refreshWarning = nil
@@ -194,7 +204,7 @@ class ReaderViewModel: ObservableObject {
         do {
             guard let source = try bookSourceDAO.get(bookSourceUrl: book.origin) else { throw BookSourceError.noRule }
             let fetched = try await engine.getChapterContent(
-                chapter: chapter, bookSource: source, nextChapterURL: Self.nextURL(after: currentChapterIndex, in: chapters))
+                chapter: chapter, bookSource: source, book: book, nextChapterURL: Self.nextURL(after: currentChapterIndex, in: chapters))
             guard requestID == chapterRequestID, !Task.isCancelled else { return false }
             display(fetched)
             do {
@@ -244,7 +254,7 @@ class ReaderViewModel: ObservableObject {
             do {
                 let fetchedContent = try await engine.getChapterContent(
                     chapter: chapter,
-                    bookSource: bookSource,
+                    bookSource: bookSource, book: book,
                     nextChapterURL: Self.nextURL(after: startIndex + offset, in: chapters)
                 )
 
@@ -288,6 +298,7 @@ class ReaderViewModel: ObservableObject {
 
         let startIndex = currentChapterIndex
         let chapterSnapshot = chapters
+        let bookSnapshot = book
         let bookUrl = book.bookUrl
         let origin = book.origin
         // 创建新的预加载任务，章节范围不随阅读导航变化。
@@ -327,7 +338,7 @@ class ReaderViewModel: ObservableObject {
                 do {
                     let fetchedContent = try await engine.getChapterContent(
                         chapter: chapter,
-                        bookSource: bookSource,
+                        bookSource: bookSource, book: bookSnapshot,
                         nextChapterURL: Self.nextURL(after: nextIndex, in: chapterSnapshot)
                     )
 
@@ -428,13 +439,15 @@ class ReaderViewModel: ObservableObject {
         let now = Date()
         let timestamp = Int64(now.timeIntervalSince1970)
         do {
-            guard try bookDAO.updateProgress(chapter: chapter, position: position, time: timestamp) else { return }
+            let anchor = ReadingAnchor.capture(in: content, position: position)
+            guard try bookDAO.updateProgress(chapter: chapter, position: position, time: timestamp, anchor: anchor) else { return }
             progressChanged = false
             var updated = book
             updated.durChapterIndex = currentChapterIndex
             updated.durChapterTitle = chapter.title
             updated.durChapterTime = timestamp
             updated.durChapterPos = position
+            updated.readingAnchor = anchor
             book = updated
             if let start = readingSince {
                 elapsed += max(0, now.timeIntervalSince(start))
@@ -553,47 +566,62 @@ class ReaderViewModel: ObservableObject {
         preloadTask = nil
     }
 
-    /// 换源后重新加载
-    func reloadWithNewSource(_ newBook: Book) async {
-        cancelPendingLoads()
-        // 更新book引用
+    /// 在原书保持可读的状态下验证目标。取消、切章、关闭或另一次换源都会使本次结果失效。
+    func switchSource(to result: SearchBook) async throws {
+        let requestID = chapterRequestID
+        func checkRequest() throws {
+            try Task.checkCancellation()
+            guard !isClosed, requestID == chapterRequestID else { throw CancellationError() }
+        }
+        try checkRequest()
+        guard result.bookUrl != book.bookUrl,
+              let source = try bookSourceDAO.get(bookSourceUrl: result.bookSourceUrl) else {
+            throw BookSourceError.noRule
+        }
+        var target = try await engine.getBookInfo(bookUrl: result.bookUrl, bookSource: source, variable: result.variable)
+        try checkRequest()
+        engine.mergeSearchResult(result, into: &target, bookSource: source)
+        guard target.bookUrl != book.bookUrl, !target.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw BookSourceError.parseError
+        }
+        let directory = try await engine.getChapterList(book: target, bookSource: source)
+        try checkRequest()
+        guard let match = ChapterMatcher.find(title: currentChapter?.title ?? book.durChapterTitle,
+                                              index: currentChapterIndex, count: chapters.count, in: directory) else {
+            throw BookSourceError.parseError
+        }
+        let chapter = directory[match.index]
+        let raw = try await engine.getChapterContent(chapter: chapter, bookSource: source, book: target,
+                                                     nextChapterURL: Self.nextURL(after: match.index, in: directory))
+        try checkRequest()
+        let rendered = readingDataDAO.applyReplaceRules(to: raw, bookUrl: target.bookUrl)
+        guard !rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw BookSourceError.parseError }
 
-        // 重新初始化
-        book = newBook
-        currentChapterIndex = max(0, newBook.durChapterIndex)
-        displayID = nil
-        currentChapter = nil
-        position = min(10000, max(0, newBook.durChapterPos))
+        saveProgress()
+        target.durChapterIndex = match.index
+        target.durChapterTitle = chapter.title
+        target.durChapterTime = Int64(Date().timeIntervalSince1970)
+        if match.matched {
+            let anchor = displayID == nil ? pendingAnchor : ReadingAnchor.capture(in: content, position: position)
+            target.durChapterPos = ReadingAnchor.resolve(anchor, in: rendered, fallback: position)
+            target.readingAnchor = ReadingAnchor.capture(in: rendered, position: target.durChapterPos)
+        }
+        target = try bookChapterDAO.commitSourceSwitch(book: target, chapters: directory, content: raw)
+        cancelPendingLoads()
+        book = target
+        chapters = directory
+        currentChapterIndex = match.index
+        currentChapter = chapter
+        position = target.durChapterPos
+        pendingAnchor = nil
         readingSince = nil
         record = nil
         elapsed = 0
         loadBookmarks()
-
-        // 清空章节缓存并重新加载
-        chapters = []
-
-        do {
-            // 加载章节列表
-            chapters = try bookChapterDAO.getChapters(bookUrl: newBook.bookUrl)
-
-            if chapters.isEmpty {
-                // 从网络获取新书源的章节
-                guard await loadChaptersFromNetwork() else { return }
-            }
-
-            // 加载当前章节
-            if !chapters.isEmpty {
-                // 尽量恢复到相同章节
-                let targetIndex = min(currentChapterIndex, chapters.count - 1)
-                await loadChapter(at: targetIndex)
-                print("✅ 换源成功，加载到第 \(targetIndex + 1) 章")
-            } else {
-                content = "新书源暂无章节"
-            }
-        } catch {
-            print("❌ 换源后加载失败: \(error)")
-            content = "换源后加载失败: \(error.localizedDescription)"
-        }
+        showRenderedContent(rendered)
+        if !match.matched { refreshWarning = "未匹配到原章节，已按目录顺序打开第 \(match.index + 1) 章，请核对。" }
+        preloadNextChapters()
+        NotificationCenter.default.post(name: .bookshelfUpdated, object: nil)
     }
 
     // MARK: - 配置管理

@@ -34,14 +34,36 @@ class BookChapterDAO {
     
     /// 仅用于完整的在线目录。缺页、乱序、跨书或明显截断时保留旧目录。
     func replaceDirectory(bookUrl: String, chapters: [BookChapter]) throws -> Book {
+        try replaceDirectory(bookUrl: bookUrl, chapters: chapters, switching: nil)
+    }
+
+    /// 新书、目录、进度与已验证正文只提交一次，原书和原书签保持独立。
+    func commitSourceSwitch(book: Book, chapters: [BookChapter], content: String) throws -> Book {
+        guard chapters.indices.contains(book.durChapterIndex),
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DatabaseError.invalidData }
+        return try replaceDirectory(bookUrl: book.bookUrl, chapters: chapters, switching: (book, content))
+    }
+
+    private func replaceDirectory(bookUrl: String, chapters: [BookChapter],
+                                  switching: (book: Book, content: String)?) throws -> Book {
         guard let db else { throw DatabaseError.notInitialized }
         guard !chapters.isEmpty, Set(chapters.map(\.url)).count == chapters.count,
               chapters.enumerated().allSatisfy({ index, item in
                   item.bookUrl == bookUrl && item.index == index && !item.url.isEmpty
               }) else { throw DatabaseError.invalidData }
         return try db.write { db in
-            guard var book = try Book.fetchOne(db, sql: "SELECT * FROM books WHERE bookUrl = ?", arguments: [bookUrl])
-            else { throw DatabaseError.invalidData }
+            let existing = try Book.fetchOne(db, sql: "SELECT * FROM books WHERE bookUrl = ?", arguments: [bookUrl])
+            guard var book = existing ?? switching?.book else { throw DatabaseError.invalidData }
+            if let incoming = switching?.book {
+                guard !book.isLocal, book.origin == incoming.origin, book.name == incoming.name else {
+                    throw DatabaseError.invalidData
+                }
+                book.tocUrl = incoming.tocUrl
+                book.variable = incoming.variable
+                book.durChapterPos = incoming.durChapterPos
+                book.durChapterTime = incoming.durChapterTime
+                book.readingAnchor = incoming.readingAnchor
+            }
             let old = try BookChapter.fetchAll(db, sql: """
                 SELECT * FROM book_chapters WHERE bookUrl = ? ORDER BY "index"
                 """, arguments: [bookUrl])
@@ -56,13 +78,23 @@ class BookChapterDAO {
                 if let title, let matches = byTitle[title], matches.count == 1 { return matches.first?.index }
                 return nil
             }
-            let target = remap(book.durChapterIndex, book.durChapterTitle)
-                ?? min(max(0, book.durChapterIndex), chapters.count - 1)
+            let target: Int
+            if let switching {
+                target = switching.book.durChapterIndex
+            } else if let index = remap(book.durChapterIndex, book.durChapterTitle) {
+                target = index
+            } else if old.isEmpty, let match = ChapterMatcher.find(title: book.durChapterTitle,
+                index: book.durChapterIndex, count: book.totalChapterNum, in: chapters) {
+                target = match.index
+            } else {
+                target = min(max(0, book.durChapterIndex), chapters.count - 1)
+            }
             book.durChapterIndex = target
             book.durChapterTitle = chapters[target].title
             book.totalChapterNum = chapters.count
             book.latestChapterTitle = chapters.last?.title
             book.lastCheckTime = Int64(Date().timeIntervalSince1970)
+            if switching != nil { try BookDAO().save(book, in: db) }
             let marks = try Row.fetchAll(db, sql: "SELECT id, chapterIndex, chapterName FROM bookmarks WHERE bookUrl = ?", arguments: [bookUrl])
             for mark in marks {
                 let id: String = mark["id"]
@@ -78,6 +110,11 @@ class BookChapterDAO {
                     SELECT 1 FROM book_chapters WHERE bookUrl = ? AND url = chapter_contents.chapterUrl
                 )
                 """, arguments: [bookUrl, bookUrl])
+            if let switching {
+                let cache = ChapterContent(chapterUrl: chapters[target].url, bookUrl: bookUrl, content: switching.content)
+                try ChapterContentDAO().save(cache, in: db)
+                return book
+            }
             try db.execute(sql: """
                 UPDATE books SET totalChapterNum = ?, latestChapterTitle = ?, lastCheckTime = ?,
                     durChapterIndex = ?, durChapterTitle = ? WHERE bookUrl = ?

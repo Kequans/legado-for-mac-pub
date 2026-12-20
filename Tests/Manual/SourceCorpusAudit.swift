@@ -21,8 +21,8 @@ func auditSourceCorpus(at path: String) throws {
             var root: Any = [["id": "first"], ["id": "second"]]
             for key in path.split(separator: ".").reversed() { root = [String(key): root] }
             let fixture = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
-            let rows = try LegadoRuleParser.jsonObjects(from: fixture, rule: raw)
-            let ok = rows.compactMap { $0["id"] as? String } == ["first", "second"]
+            let rows = try LegadoRuleParser.rows(html: fixture, rule: raw, baseURL: "", jsLib: nil)
+            let ok = try rows.map { try $0.read("id", baseURL: "", jsLib: nil) } == ["first", "second"]
             if wildcard { explicit += 1; if ok { explicitPassed += 1 } }
             else { total += 1; if ok { passed += 1 } }
         }
@@ -42,6 +42,17 @@ private func auditScriptSyntax(_ sources: [BookSource]) throws {
         defer { JSStringRelease(code) }
         return JSCheckScriptSyntax(context, code, nil, 1, nil)
     }
+    func checkBinding(_ script: String) throws -> (changed: Bool, passed: Bool) {
+        var vars: [String: Any] = [:]
+        var nestedOK = true
+        let bound = try RuleTemplate.bindFields(in: script, variables: &vars) { expression in
+            if !expression.hasPrefix("@"), !expression.hasPrefix("$."), !expression.hasPrefix("$[") {
+                nestedOK = nestedOK && valid(expression)
+            }
+            return 17
+        }
+        return (bound != script, nestedOK && valid(bound))
+    }
     let stages = [("详情链接", sources.compactMap { $0.ruleSearch?.bookUrl }),
                   ("目录链接", sources.compactMap { $0.ruleBookInfo?.tocUrl }),
                   ("章节链接", sources.compactMap { $0.ruleToc?.chapterUrl })]
@@ -50,17 +61,40 @@ private func auditScriptSyntax(_ sources: [BookSource]) throws {
         var total = 0, before = 0, after = 0
         for rule in rules where rule.contains("{{") {
             for segment in RuleAnalyzer.splitRule(rule) where segment.mode == .js {
-                var vars: [String: Any] = [:]
-                let bound = try RuleTemplate.bindJSONFields(in: segment.content, variables: &vars) { _ in 17 }
-                guard bound != segment.content else { continue }
+                let check = try checkBinding(segment.content)
+                guard check.changed else { continue }
                 total += 1
-                let oldOK = valid(segment.content), newOK = valid(bound)
+                let oldOK = valid(segment.content), newOK = check.passed
                 if oldOK { before += 1 }
                 if newOK { after += 1 }
                 if oldOK && !newOK { regressions += 1 }
             }
         }
         print("\(stage) JS 字段模板：绑定前语法通过 \(before)/\(total)，绑定后 \(after)/\(total)（未执行）")
+    }
+    let chains = [("搜索列表", sources.compactMap { $0.ruleSearch?.bookList }),
+                  ("发现列表", sources.compactMap { $0.ruleExplore?.bookList }),
+                  ("详情初始化", sources.compactMap { $0.ruleBookInfo?.`init` }),
+                  ("目录列表", sources.compactMap { $0.ruleToc?.chapterList }),
+                  ("正文", sources.compactMap { $0.ruleContent?.content }),
+                  ("整章替换", sources.compactMap { $0.ruleContent?.replaceRegex })]
+    for (stage, rules) in chains {
+        var count = 0, total = 0, passed = 0
+        for rule in rules {
+            let scripts = RuleAnalyzer.splitRule(rule).filter { $0.mode == .js }
+            if !scripts.isEmpty { count += 1 }
+            for script in scripts {
+                total += 1
+                if try checkBinding(script.content).passed { passed += 1 }
+                else if valid(script.content) { regressions += 1 }
+            }
+        }
+        print("\(stage)：含 JS 规则 \(count)，绑定后片段语法通过 \(passed)/\(total)（未执行）")
+    }
+    for (stage, hooks) in [("目录预处理", sources.compactMap { $0.ruleToc?.preUpdateJs }),
+                           ("目录格式化", sources.compactMap { $0.ruleToc?.formatJs })] {
+        let scripts = hooks.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        print("\(stage)：原始脚本语法通过 \(scripts.filter(valid).count)/\(scripts.count)（未执行）")
     }
     guard regressions == 0 else { throw BookSourceError.parseError }
 }

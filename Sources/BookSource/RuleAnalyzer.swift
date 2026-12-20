@@ -1,5 +1,4 @@
 import Foundation
-import JavaScriptCore
 
 /// 规则解析器 - 支持CSS、XPath、JSON、JS混合规则
 class RuleAnalyzer {
@@ -17,7 +16,12 @@ class RuleAnalyzer {
     }
     
     private static let jsPattern = try! NSRegularExpression(
-        pattern: #"<js>([\s\S]*?)<\/js>|@js:([\s\S]*?)(?=<js>|@js:|$)"#, options: [.caseInsensitive])
+        pattern: #"<js>([\s\S]*?)<\/js>|@js:([\s\S]*)"#, options: [.caseInsensitive])
+
+    static func hasScript(_ rule: String) -> Bool {
+        guard rule.contains("<") || rule.contains("@") else { return false }
+        return jsPattern.firstMatch(in: rule, range: NSRange(rule.startIndex..., in: rule)) != nil
+    }
 
     /// 将规则字符串拆分为多个片段
     static func splitRule(_ ruleStr: String) -> [RuleSegment] {
@@ -47,9 +51,7 @@ class RuleAnalyzer {
                 jsContent = nsString.substring(with: match.range(at: 2))
             }
             
-            if !jsContent.isEmpty {
-                segments.append(RuleSegment(content: jsContent.trimmingCharacters(in: .whitespacesAndNewlines), mode: .js))
-            }
+            segments.append(RuleSegment(content: jsContent.trimmingCharacters(in: .whitespacesAndNewlines), mode: .js))
             
             lastEnd = match.range.location + match.range.length
         }
@@ -91,36 +93,5 @@ class RuleAnalyzer {
         
         // 默认为CSS选择器
         return .default
-    }
-    
-    /// 清理规则前缀
-    static func cleanRulePrefix(_ rule: String, mode: RuleMode) -> String {
-        var cleaned = rule.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        switch mode {
-        case .xpath:
-            if cleaned.hasPrefix("@XPath:") {
-                cleaned = String(cleaned.dropFirst(7))
-            }
-        case .json:
-            if cleaned.hasPrefix("@Json:") {
-                cleaned = String(cleaned.dropFirst(6))
-            }
-        case .regex:
-            if cleaned.hasPrefix(":") {
-                cleaned = String(cleaned.dropFirst(1))
-            }
-        case .default:
-            if cleaned.hasPrefix("@CSS:") {
-                cleaned = String(cleaned.dropFirst(5))
-            } else if cleaned.hasPrefix("@@") {
-                cleaned = String(cleaned.dropFirst(2))
-            }
-        case .js:
-            // JS规则在splitRule时已经清理
-            break
-        }
-        
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
